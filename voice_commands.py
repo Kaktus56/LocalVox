@@ -17,7 +17,8 @@ class CommandProcessor:
             words = " ".join(str(c.get("phrase", "")).lower().split()).split()
             if words and c.get("action"):
                 self.commands.append({"words": words, "action": c["action"],
-                                      "value": str(c.get("value", ""))})
+                                      "value": str(c.get("value", "")),
+                                      "phrase": " ".join(words)})
         self.commands.sort(key=lambda c: -len(c["words"]))
 
     def process(self, text):
@@ -43,6 +44,17 @@ class CommandProcessor:
         if buf:
             out.append(("text", " ".join(buf)))
         return out
+
+    def match(self, text):
+        """Точное совпадение всей фразы — для командного режима."""
+        norm = " ".join(str(text).lower().split())
+        for cmd in self.commands:
+            if cmd["phrase"] == norm:
+                return cmd
+        return None
+
+    def phrases(self):
+        return [c["phrase"] for c in self.commands]
 
 
 def expand_template(value: str) -> str:

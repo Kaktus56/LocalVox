@@ -8,6 +8,7 @@ class TrayIcon(QObject):
     show_requested = Signal()
     quit_requested = Signal()
     toggle_requested = Signal()
+    hud_requested = Signal()
 
     def __init__(self, icon, parent=None):
         super().__init__(parent)
@@ -15,7 +16,8 @@ class TrayIcon(QObject):
         self._tray.setToolTip("Voice Input")
         self._menu = QMenu()
         for text, sig in [(tr("tray.show"), self.show_requested),
-                          (tr("tray.toggle"), self.toggle_requested)]:
+                          (tr("tray.toggle"), self.toggle_requested),
+                          (tr("tray.hud"), self.hud_requested)]:
             a = QAction(text, self._menu)
             a.triggered.connect(sig)
             self._menu.addAction(a)

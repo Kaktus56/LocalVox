@@ -27,7 +27,7 @@ _PRETTY = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "cmd": "Win",
            "space": "Space", "tab": "Tab", "enter": "Enter", "esc": "Esc",
            "backspace": "Backspace", "caps_lock": "CapsLock"}
 _LLKHF_INJECTED = 0x10 | 0x02
-_MOUSE_MSGS = {0x0207, 0x0208, 0x020B, 0x020C}  # middle/x down/up
+_MOUSE_MSGS = {0x0207, 0x0208, 0x020B, 0x020C}
 
 
 def format_key(key):
@@ -121,6 +121,7 @@ def _main_vk(main):
 class HotkeyManager(QObject):
     record_triggered = Signal()
     pause_triggered = Signal()
+    commands_triggered = Signal()
     hold_pressed = Signal()
     hold_released = Signal()
 
@@ -128,22 +129,22 @@ class HotkeyManager(QObject):
         super().__init__(parent)
         self.record_combo = cfg.get("hotkey")
         self.pause_combo = cfg.get("hotkey_pause") or None
+        self.commands_combo = cfg.get("hotkey_commands") or None
         self.mode = cfg.get("record_mode", "toggle")
         self._kb = None
         self._ms = None
         self._mods = set()
         self._keys = set()
         self._mouse = set()
-        self._rec_active = False
-        self._pause_active = False
-        self._rec = (frozenset(), "")
-        self._pause = None
+        self._active = {"rec": False, "pause": False, "cmd": False}
+        self._specs = {}
         self._suppress_vks = set()
         self._suppress_mouse = set()
 
-    def configure(self, record, pause, mode):
+    def configure(self, record, pause, commands, mode):
         self.record_combo = record
         self.pause_combo = pause or None
+        self.commands_combo = commands or None
         self.mode = mode
 
     def _sat(self, spec):
@@ -174,23 +175,30 @@ class HotkeyManager(QObject):
 
     def start(self):
         self.stop()
-        rec = normalize_combo(self.record_combo)
-        if not rec:
-            raise RuntimeError(tr("err.hotkey_record", combo=self.record_combo))
-        pause = None
+        rec = pause = cmd = None
+        if self.record_combo:
+            rec = normalize_combo(self.record_combo)
+            if not rec:
+                raise RuntimeError(tr("err.hotkey_record", combo=self.record_combo))
         if self.pause_combo:
             pause = normalize_combo(self.pause_combo)
             if not pause:
                 raise RuntimeError(tr("err.hotkey_pause", combo=self.pause_combo))
-            if pause == rec:
-                raise RuntimeError(tr("err.keys_same"))
-        self.record_combo, self.pause_combo = rec, pause
-        self._rec = _split(rec)
-        self._pause = _split(pause) if pause else None
+        if self.commands_combo:
+            cmd = normalize_combo(self.commands_combo)
+            if not cmd:
+                raise RuntimeError(tr("err.hotkey_commands", combo=self.commands_combo))
+        combos = [c for c in (rec, pause, cmd) if c]
+        if len(set(combos)) != len(combos):
+            raise RuntimeError(tr("err.keys_same"))
+        self.record_combo, self.pause_combo, self.commands_combo = rec, pause, cmd
+        self._specs = {"rec": _split(rec) if rec else None,
+                       "pause": _split(pause) if pause else None,
+                       "cmd": _split(cmd) if cmd else None}
+        if not combos:
+            return  # все клавиши отключены — слушатели не нужны
         self._suppress_vks, self._suppress_mouse = set(), set()
-        for combo in (rec, pause):
-            if not combo:
-                continue
+        for combo in combos:
             main = _split(combo)[1]
             if main in _MOUSE:
                 self._suppress_mouse.add(main.split(":")[1])
@@ -209,23 +217,28 @@ class HotkeyManager(QObject):
         self._ms.start()
 
     def _check_triggers(self):
-        if not self._rec_active and self._sat(self._rec):
-            self._rec_active = True
+        if not self._active["rec"] and self._sat(self._specs.get("rec")):
+            self._active["rec"] = True
             if self.mode == "hold":
                 self.hold_pressed.emit()
             else:
                 self.record_triggered.emit()
-        if self._pause and not self._pause_active and self._sat(self._pause):
-            self._pause_active = True
+        if not self._active["pause"] and self._sat(self._specs.get("pause")):
+            self._active["pause"] = True
             self.pause_triggered.emit()
+        if not self._active["cmd"] and self._sat(self._specs.get("cmd")):
+            self._active["cmd"] = True
+            self.commands_triggered.emit()
 
     def _check_releases(self):
-        if self._rec_active and not self._sat(self._rec):
-            self._rec_active = False
+        if self._active["rec"] and not self._sat(self._specs.get("rec")):
+            self._active["rec"] = False
             if self.mode == "hold":
                 self.hold_released.emit()
-        if self._pause_active and not self._sat(self._pause):
-            self._pause_active = False
+        if self._active["pause"] and not self._sat(self._specs.get("pause")):
+            self._active["pause"] = False
+        if self._active["cmd"] and not self._sat(self._specs.get("cmd")):
+            self._active["cmd"] = False
 
     def _on_press(self, key):
         if injection_active():
@@ -270,11 +283,11 @@ class HotkeyManager(QObject):
                 except Exception:
                     pass
         self._kb = self._ms = None
-        if self._rec_active:
-            self._rec_active = False
+        if self._active["rec"]:
+            self._active["rec"] = False
             if self.mode == "hold":
                 self.hold_released.emit()
-        self._pause_active = False
+        self._active = {"rec": False, "pause": False, "cmd": False}
         self._mods.clear()
         self._keys.clear()
         self._mouse.clear()
@@ -311,46 +324,44 @@ class HotkeyCapture(QObject):
 
     def start(self):
         self.stop()
-        self._mods = set()
-        self._done = False
-
-        def on_press(key):
-            if key in _MODS:
-                self._mods.add(_MODS[key])
-                return
-            if key == keyboard.Key.esc and not self._mods:
-                self._finish("")
-                return False
-            name = format_key(key)
-            if name is None or name in _ORDER:
-                return
-            mods = [m for m in _ORDER if m in self._mods]
-            combo = normalize_combo("+".join(mods + [name]))
-            if combo:
-                self._finish(combo)
-                return False
-
-        def on_release(key):
-            if key in _MODS:
-                self._mods.discard(_MODS[key])
-
-        def on_click(x, y, button, pressed):
-            if not pressed:
-                return
-            name = next((k for k, v in _MOUSE.items() if v == button), None)
-            if name:
-                mods = [m for m in _ORDER if m in self._mods]
-                combo = normalize_combo("+".join(mods + [name]))
-                if combo:
-                    self._finish(combo)
-                    return False
-
+        rec = pause = cmd = None
+        if self.record_combo:
+            rec = normalize_combo(self.record_combo)
+            if not rec:
+                raise RuntimeError(tr("err.hotkey_record", combo=self.record_combo))
+        if self.pause_combo:
+            pause = normalize_combo(self.pause_combo)
+            if not pause:
+                raise RuntimeError(tr("err.hotkey_pause", combo=self.pause_combo))
+        if self.commands_combo:
+            cmd = normalize_combo(self.commands_combo)
+            if not cmd:
+                raise RuntimeError(tr("err.hotkey_commands", combo=self.commands_combo))
+        combos = [c for c in (rec, pause, cmd) if c]
+        if len(set(combos)) != len(combos):
+            raise RuntimeError(tr("err.keys_same"))
+        self.record_combo, self.pause_combo, self.commands_combo = rec, pause, cmd
+        self._specs = {"rec": _split(rec) if rec else None,
+                       "pause": _split(pause) if pause else None,
+                       "cmd": _split(cmd) if cmd else None}
+        if not combos:
+            return  # все клавиши отключены — слушатели не нужны
+        self._suppress_vks, self._suppress_mouse = set(), set()
+        for combo in combos:
+            main = _split(combo)[1]
+            if main in _MOUSE:
+                self._suppress_mouse.add(main.split(":")[1])
+            elif is_bare(combo):
+                vk = _main_vk(main)
+                if vk:
+                    self._suppress_vks.add(vk)
         kb_kwargs = {"win32_event_filter": self._win_kb_filter} if os.name == "nt" else {}
         ms_kwargs = {"win32_event_filter": self._win_ms_filter} if os.name == "nt" else {}
-        self._kb = keyboard.Listener(on_press=on_press, on_release=on_release, **kb_kwargs)
+        self._kb = keyboard.Listener(on_press=self._on_press,
+                                     on_release=self._on_release, **kb_kwargs)
         self._kb.daemon = True
         self._kb.start()
-        self._ms = mouse.Listener(on_click=on_click, **ms_kwargs)
+        self._ms = mouse.Listener(on_click=self._on_click, **ms_kwargs)
         self._ms.daemon = True
         self._ms.start()
 

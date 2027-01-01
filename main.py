@@ -4,6 +4,8 @@ import os
 import sys
 import threading
 import time
+from collections import deque
+from pathlib import Path
 
 import pyperclip
 from PySide6.QtCore import Qt, QTimer, QVariantAnimation, QSize, QUrl
@@ -17,7 +19,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
 
 import theme
 import logging_setup
-from config import load_config, save_config, resolve_path, DEFAULTS, BASE_DIR
+from config import load_config, save_config, resolve_path, DEFAULTS
 from i18n import tr, load_language, available
 from audio_engine import (AudioEngine, MicMonitor, ModelLoader, FileTranscriber,
                           get_cached_model, set_model_cache_size)
@@ -26,7 +28,9 @@ from text_pipeline import TextPipeline, Replacements
 from text_output import TextOutput, press_combo
 from hotkeys import HotkeyManager, normalize_combo, pretty
 from voice_commands import CommandProcessor, run_console, run_launch, expand_template
+from subtitles import build_srt, stamp
 from tray import TrayIcon
+from hud import HudWindow
 from autostart import set_autostart, is_autostart_enabled
 from settings_page import SettingsPage
 
@@ -55,7 +59,9 @@ class MainWindow(QMainWindow):
         self.monitor = MicMonitor(parent=self)
         self.pipeline = TextPipeline(parent=self)
         self.tray = None
+        self.hud = None
         self.rec_state = "idle"
+        self._settings_open = False
         self._model_path = None
         self._model_raw = self.config["model_path"]
         self._pending_model = None
@@ -66,20 +72,27 @@ class MainWindow(QMainWindow):
         self._transcriber = None
         self._file_progress = None
         self._file_acc = []
+        self._file_segments = []
+        self._file_times = deque()
+        self._current_file_path = None
+        self._session_t0 = None
+        self._cmd_from_idle = False
+        self._hold_return_state = None
         self._force_quit = False
         self._tray_hint_shown = False
         self._shutdown_done = False
-        self._settings_open = False
         self._server = None
         self._cmd_processor = CommandProcessor(self.config.get("voice_commands", []))
         self._stats = {"words": 0, "secs": 0.0, "t0": None}
 
         self._build_ui()
         self._init_pulse()
+        self._init_hud()
 
         self.hotkeys = HotkeyManager(self.config, parent=self)
         self.hotkeys.record_triggered.connect(self.toggle_state)
         self.hotkeys.pause_triggered.connect(self._pause_hotkey)
+        self.hotkeys.commands_triggered.connect(self._toggle_commands_mode)
         self.hotkeys.hold_pressed.connect(self._hold_pressed)
         self.hotkeys.hold_released.connect(self._hold_released)
         self.resume_hotkey()
@@ -88,11 +101,15 @@ class MainWindow(QMainWindow):
         self.tray.show_requested.connect(self.show_from_tray)
         self.tray.quit_requested.connect(self.quit_app)
         self.tray.toggle_requested.connect(self.toggle_state)
+        self.tray.hud_requested.connect(self._toggle_hud)
 
         self.engine.partial.connect(self._on_partial)
         self.engine.final.connect(self._on_final)
         self.engine.error.connect(lambda m: self.banner(m, "error"))
         self.engine.level.connect(self._on_level)
+        self.engine.sleep_phrase.connect(self._on_sleep_phrase)
+        self.engine.sleep_timeout.connect(self._on_sleep_timeout)
+        self.engine.command_phrase.connect(self._on_command_phrase)
         self.pipeline.ready.connect(self._pipeline_ready)
         self.pipeline.error.connect(lambda m: self.banner(tr("banner.pipeline_fail", err=m),
                                                          "error"))
@@ -113,19 +130,18 @@ class MainWindow(QMainWindow):
         if self.config.get("language") not in {c for c, _ in available()}:
             self.config["language"] = "ru"
             changed = True
-        combo = normalize_combo(self.config.get("hotkey", ""))
-        if combo != self.config.get("hotkey"):
-            self.config["hotkey"] = combo or DEFAULTS["hotkey"]
-            changed = True
-        pause = normalize_combo(self.config.get("hotkey_pause", ""))
-        if pause != self.config.get("hotkey_pause"):
-            self.config["hotkey_pause"] = pause or DEFAULTS["hotkey_pause"]
-            changed = True
-        if self.config["hotkey_pause"] == self.config["hotkey"]:
-            self.config["hotkey_pause"] = DEFAULTS["hotkey_pause"]
-            changed = True
-        if self.config.get("record_mode") not in ("toggle", "hold"):
-            self.config["record_mode"] = "toggle"
+        for key in ("hotkey", "hotkey_pause", "hotkey_commands"):
+            raw = self.config.get(key, "")
+            if not raw:
+                continue
+            combo = normalize_combo(raw)
+            if combo != raw:
+                self.config[key] = combo or (DEFAULTS["hotkey"] if key == "hotkey" else "")
+                changed = True
+        keys = [k for k in (self.config["hotkey"], self.config["hotkey_pause"],
+                            self.config["hotkey_commands"]) if k]
+        if len(set(keys)) != len(keys):
+            self.config["hotkey_commands"] = ""
             changed = True
         idx = self.config.get("device_index")
         if idx is not None:
@@ -278,10 +294,45 @@ class MainWindow(QMainWindow):
         self._pulse.setKeyValueAt(1.0, 1.0)
         self._pulse.valueChanged.connect(self._pulse_effect.setOpacity)
 
+    def _init_hud(self):
+        self.hud = HudWindow()
+        self.hud.moved.connect(self._hud_moved)
+        self.hud.show_main_requested.connect(self.show_from_tray)
+        self.hud.hide_requested.connect(self._hide_hud)
+        self.hud.quit_requested.connect(self.quit_app)
+        self.hud.toggle_requested.connect(self.toggle_state)
+        pos = self.config.get("hud_pos")
+        if pos:
+            self.hud.move(pos[0], pos[1])
+        else:
+            geo = QApplication.primaryScreen().availableGeometry()
+            self.hud.move(geo.right() - 250, geo.top() + 20)
+        if self.config.get("hud_enabled"):
+            self.hud.show()
+
+    def _hud_moved(self, x, y):
+        self.config["hud_pos"] = [int(x), int(y)]
+        save_config(self.config)
+
+    def _toggle_hud(self):
+        self.config["hud_enabled"] = not self.config.get("hud_enabled")
+        save_config(self.config)
+        self.hud.setVisible(self.config["hud_enabled"])
+        self.settings.hud_cb.setChecked(self.config["hud_enabled"])
+        self.settings.mark_saved()
+
+    def _hide_hud(self):
+        self.config["hud_enabled"] = False
+        save_config(self.config)
+        self.hud.hide()
+        self.settings.hud_cb.setChecked(False)
+        self.settings.mark_saved()
+
     def _open_output(self):
         self.output.output_dir.mkdir(parents=True, exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.output.output_dir)))
 
+    # ---------- настройки / навигация ----------
     def _confirm_settings_leave(self):
         if self.stack.currentIndex() != 1 or not self.settings.is_dirty():
             return True
@@ -386,7 +437,7 @@ class MainWindow(QMainWindow):
         save_config(self.config)
         self.mic_button.setEnabled(True)
         if was_running:
-            self.engine.start(self.config.get("device_index"))
+            self._start_engine(self.engine.mode)
         if self.rec_state == "idle":
             self.last_phrase.setText(tr("home.ready"))
         self.settings.refresh_cache_status()
@@ -464,10 +515,14 @@ class MainWindow(QMainWindow):
     def _on_partial(self, text):
         if self.config.get("partial_updates", True) and self.rec_state == "listening" and text:
             self.last_phrase.setText(text)
+        if self.hud and self.hud.isVisible() and self.rec_state == "listening":
+            self.hud.set_text(text)
 
     def _on_final(self, text):
         self.last_phrase.setText(text)
         self.history.appendPlainText(text)
+        if self.hud and self.hud.isVisible():
+            self.hud.set_text(text)
         self.pipeline.submit(text, "live")
 
     def _pipeline_ready(self, segs, origin):
@@ -480,11 +535,17 @@ class MainWindow(QMainWindow):
                     self.banner(tr("banner.action_fail", err=exc), "error")
                 continue
             if origin == "file":
+                t = self._file_times.popleft() if self._file_times else 0.0
                 if self.output.mode == "file":
-                    self._safe_send(payload)
+                    line = f"{stamp(t)} {payload}" if self.config.get("timestamps_enabled") \
+                        else payload
+                    self._safe_send(line)
                 else:
                     self._file_acc.append(payload)
             else:
+                if self.output.mode == "file" and self.config.get("timestamps_enabled") \
+                        and self._session_t0 is not None:
+                    payload = f"{stamp(time.monotonic() - self._session_t0)} {payload}"
                 self._safe_send(payload)
                 self._stats["words"] += len(payload.split())
         self._update_stats_label()
@@ -534,6 +595,8 @@ class MainWindow(QMainWindow):
 
     def _on_level(self, peak):
         self.level_bar.setValue(min(100, int(peak * 100)))
+        if self.hud and self.hud.isVisible():
+            self.hud.set_level(peak)
 
     # ---------- статистика ----------
     def _stats_tick_start(self):
@@ -560,45 +623,103 @@ class MainWindow(QMainWindow):
         self.stats_label.show()
 
     # ---------- состояния записи ----------
+    def _sleep_grammar(self):
+        phrases = []
+        if self.config.get("wake_enabled"):
+            phrases.append(self.config.get("wake_phrase", ""))
+        if self.config.get("cmdmode_enabled"):
+            phrases += self._cmd_processor.phrases()
+        seen, out = set(), []
+        for p in phrases:
+            if p and p not in seen:
+                seen.add(p)
+                out.append(p)
+        return out + ["[unk]"]
+
+    def _start_engine(self, mode="dictation"):
+        grammar = None
+        if mode == "wake":
+            grammar = self._sleep_grammar()
+        elif mode == "commands":
+            grammar = self._cmd_processor.phrases() + ["[unk]"]
+        wav_path = None
+        if mode == "dictation" and self.config.get("wav_record"):
+            wav_path = str(self.output.output_dir /
+                           time.strftime("session_%Y%m%d_%H%M%S.wav"))
+        sleep_to = self.config.get("sleep_timeout", 20) \
+            if self.config.get("wake_enabled") and mode == "dictation" else 0
+        return self.engine.start(self.config.get("device_index"), mode=mode,
+                                 grammar=grammar, wav_path=wav_path,
+                                 sleep_timeout=sleep_to)
+
+    def _ensure_session(self):
+        if self._session_t0 is None:
+            self.output.start_session()
+            self._session_t0 = time.monotonic()
+            self._stats = {"words": 0, "secs": 0.0, "t0": None}
+
     def toggle_state(self):
         if self._settings_open:
             self.banner(tr("banner.settings_locked"))
             return
         if self.rec_state == "idle":
             self._start_listening()
-        elif self.rec_state == "listening":
-            self._stop_listening()
-        else:
+        elif self.rec_state == "commands":
+            self._toggle_commands_mode()
+        elif self.rec_state == "paused":
             self._resume_listening()
-
-    def resume_hotkey(self):
-        if self._settings_open:
-            return
-        try:
-            self.hotkeys.start()
-        except Exception as exc:
-            self.banner(tr("banner.hotkeys_inactive", err=exc), "error")
+        else:
+            self._stop_listening()
 
     def _pause_hotkey(self):
+        if self.rec_state == "sleeping":
+            self._on_wake()
+            return
         if self.config.get("record_mode") == "hold":
-            if self.rec_state != "idle":
+            if self.rec_state not in ("idle", "commands"):
                 self._stop_listening()
         else:
-            if self.rec_state != "idle":
+            if self.rec_state in ("listening", "paused"):
                 self._toggle_pause()
 
     def _hold_pressed(self):
+        if self._settings_open:
+            return
         if self.rec_state == "idle":
             self._start_listening()
         elif self.rec_state == "paused":
             self._resume_listening()
+        elif self.rec_state in ("sleeping", "commands"):
+            # PTT поверх сна/команд: временная диктовка, возврат при отпускании
+            self._hold_return_state = self.rec_state
+            self._ensure_session()
+            self.engine.set_mode("dictation")
+            self.engine.set_sleep_timeout(0)
+            self.engine.resume()
+            self._stats_tick_start()
+            self.rec_state = "listening"
+            self._update_state_ui()
+            self._beep(880)
 
     def _hold_released(self):
-        if self.rec_state == "listening":
-            self.engine.pause()
-            self._stats_tick_stop()
+        if self.rec_state != "listening":
+            self._hold_return_state = None
+            return
+        self.engine.pause()          # флашим недосказанную фразу
+        self._stats_tick_stop()
+        back = self._hold_return_state
+        self._hold_return_state = None
+        if back == "sleeping":
+            self.engine.set_mode("wake", self._sleep_grammar())
+            self.engine.resume()
+            self.rec_state = "sleeping"
+        elif back == "commands":
+            self.engine.set_mode("commands", self._cmd_processor.phrases() + ["[unk]"])
+            self.engine.resume()
+            self.rec_state = "commands"
+        else:
             self.rec_state = "paused"
-            self._update_state_ui()
+        self._update_state_ui()
 
     def _start_listening(self):
         if self.engine.model is None:
@@ -607,10 +728,13 @@ class MainWindow(QMainWindow):
         if self.monitor.active:
             self.monitor.stop()
             self.settings.sync_monitor()
-        if not self.engine.start(self.config.get("device_index")):
+        if not self._start_engine("dictation"):
             return
         self.output.start_session()
+        self._session_t0 = time.monotonic()
         self._stats = {"words": 0, "secs": 0.0, "t0": None}
+        self._hold_return_state = None
+        self._cmd_from_idle = False
         self._stats_tick_start()
         self.rec_state = "listening"
         self._update_state_ui()
@@ -620,6 +744,9 @@ class MainWindow(QMainWindow):
     def _stop_listening(self):
         self.engine.stop()
         self._stats_tick_stop()
+        self._session_t0 = None
+        self._hold_return_state = None
+        self._cmd_from_idle = False
         self.rec_state = "idle"
         self._update_state_ui()
         self._beep(440)
@@ -640,17 +767,134 @@ class MainWindow(QMainWindow):
         self.rec_state = "listening"
         self._update_state_ui()
 
+    def _start_assistant(self):
+        """Старт сразу в спящий режим: слушает пробуждение и команды, без диктовки."""
+        if self._settings_open or self.engine.running:
+            return
+        if self.engine.model is None:
+            self.banner(tr("banner.model_not_loaded"), "error")
+            return
+        if not (self.config.get("wake_enabled") or self.config.get("cmdmode_enabled")):
+            self.banner(tr("banner.assistant_needs"), "error")
+            return
+        if self.monitor.active:
+            self.monitor.stop()
+            self.settings.sync_monitor()
+        if not self._start_engine("wake"):
+            return
+        self.output.start_session()
+        self._session_t0 = time.monotonic()
+        self._stats = {"words": 0, "secs": 0.0, "t0": None}
+        self.rec_state = "sleeping"
+        self._update_state_ui()
+        self._beep(300)
+        log.info("Assistant (sleep) started")
+
+    def _on_sleep_timeout(self):
+        if (self.rec_state != "listening" or not self.config.get("wake_enabled")
+                or self._hold_return_state is not None):
+            return
+        self.engine.set_mode("wake", self._sleep_grammar())
+        self._stats_tick_stop()
+        self.rec_state = "sleeping"
+        self._update_state_ui()
+        self._beep(300)
+        log.info("Sleep mode (silence timeout)")
+
+    def _on_sleep_phrase(self, text):
+        if self.rec_state != "sleeping":
+            return
+        norm = " ".join(text.lower().split())
+        wake = self.config.get("wake_phrase", "")
+        has_wake = (self.config.get("wake_enabled") and bool(wake)
+                    and (norm == wake or f" {wake} " in f" {norm} "))
+        if self.config.get("cmdmode_enabled") and self._cmd_processor.commands:
+            for kind, payload in self._cmd_processor.process(text):
+                if kind == "action":
+                    log.info("Sleep command: %s", payload.get("phrase"))
+                    try:
+                        self._run_voice_action(payload)
+                    except Exception as exc:
+                        log.exception("Sleep command failed")
+                        self.banner(tr("banner.action_fail", err=exc), "error")
+        if has_wake and self.rec_state == "sleeping":
+            self._on_wake()
+
+    def _on_wake(self):
+        if self.rec_state != "sleeping":
+            return
+        self._ensure_session()
+        self.engine.set_mode("dictation")
+        self.engine.set_sleep_timeout(self.config.get("sleep_timeout", 20)
+                                      if self.config.get("wake_enabled") else 0)
+        self.engine.resume()
+        self._stats_tick_start()
+        self.rec_state = "listening"
+        self._update_state_ui()
+        self._beep(880)
+        log.info("Wake word detected")
+
+    def _toggle_commands_mode(self):
+        if self._settings_open:
+            return
+        if not self.config.get("cmdmode_enabled"):
+            self.banner(tr("banner.cmdmode_disabled"), "error")
+            return
+        if self.rec_state == "commands":
+            if self._cmd_from_idle:
+                self._stop_listening()
+            elif self.config.get("wake_enabled"):
+                self.engine.set_mode("wake", self._sleep_grammar())
+                self.rec_state = "sleeping"
+                self._update_state_ui()
+            else:
+                self.engine.set_mode("dictation")
+                self.engine.pause()
+                self.rec_state = "paused"
+                self._update_state_ui()
+            return
+        phrases = self._cmd_processor.phrases()
+        if not phrases:
+            self.banner(tr("banner.cmdmode_empty"), "error")
+            return
+        if self.rec_state == "idle":
+            if self.engine.model is None:
+                self.banner(tr("banner.model_not_loaded"), "error")
+                return
+            if not self._start_engine("commands"):
+                return
+            self._cmd_from_idle = True
+        else:
+            self.engine.set_mode("commands", phrases + ["[unk]"])
+            self._cmd_from_idle = False
+        self.rec_state = "commands"
+        self._update_state_ui()
+        self._beep(660)
+
+    def _on_command_phrase(self, text):
+        cmd = self._cmd_processor.match(text)
+        if cmd:
+            log.info("Command mode phrase: %s", text)
+            try:
+                self._run_voice_action(cmd)
+            except Exception as exc:
+                log.exception("Command failed")
+                self.banner(tr("banner.action_fail", err=exc), "error")
+
     def _update_state_ui(self):
         s = self.rec_state
-        self.mic_button.setStyleSheet(theme.MIC_STYLE[s])
+        self.mic_button.setStyleSheet(theme.MIC_STYLE.get(s, theme.MIC_STYLE["idle"]))
         icon_name, color, tip = {
             "idle": ("fa5s.microphone", theme.TEXT, tr("tip.start")),
             "listening": ("fa5s.stop", theme.BG, tr("tip.stop")),
             "paused": ("fa5s.play", theme.TEXT, tr("tip.resume")),
+            "sleeping": ("fa5s.moon", theme.TEXT, tr("tip.stop")),
+            "commands": ("fa5s.terminal", theme.TEXT, tr("tip.stop")),
         }[s]
         self.mic_button.setIcon(theme.icon(icon_name, color))
-        self.mic_button.setToolTip(f"{tip} — {pretty(self.config['hotkey'])}")
-        self.pause_button.setVisible(s != "idle")
+        hk = self.config.get("hotkey")
+        self.mic_button.setToolTip(f"{tip} — {pretty(hk)}" if hk else tip)
+        self.pause_button.setVisible(s in ("listening", "paused"))
         self.pause_button.setText(tr("btn.pause") if s == "listening" else tr("btn.resume"))
         self.upload_button.setVisible(s == "idle")
         self.folder_btn.setVisible(self.output.mode == "file")
@@ -662,6 +906,8 @@ class MainWindow(QMainWindow):
         if s == "idle":
             self.level_bar.setValue(0)
         self._update_stats_label()
+        if self.hud:
+            self.hud.set_state(s)
         if self.tray:
             self.tray.set_icon(theme.icon("fa5s.microphone",
                                           theme.ACCENT if s != "idle" else theme.MUTED))
@@ -694,9 +940,12 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._file_acc = []
+        self._file_segments = []
+        self._file_times.clear()
+        self._current_file_path = path
         self.output.start_session()
         self._transcriber = FileTranscriber(self.engine.model, path, parent=self)
-        self._transcriber.text.connect(self._on_file_text)
+        self._transcriber.segment.connect(self._on_file_segment)
         self._transcriber.failed.connect(lambda m: self.banner(m, "error"))
         self._transcriber.progress.connect(self._on_file_progress)
         self._transcriber.finished.connect(self._file_done)
@@ -713,9 +962,11 @@ class MainWindow(QMainWindow):
         if self._file_progress is not None:
             self._file_progress.setValue(v)
 
-    def _on_file_text(self, text):
+    def _on_file_segment(self, text, start, end):
         self.last_phrase.setText(text)
         self.history.appendPlainText(text)
+        self._file_segments.append((text, start, end))
+        self._file_times.append(start)
         self.pipeline.submit(text, "file")
 
     def _file_done(self):
@@ -723,6 +974,14 @@ class MainWindow(QMainWindow):
             self._file_progress.close()
             self._file_progress.deleteLater()
             self._file_progress = None
+        if self.config.get("srt_enabled") and self._file_segments:
+            try:
+                srt_path = self.output.output_dir / \
+                    (Path(self._current_file_path).stem + ".srt")
+                srt_path.write_text(build_srt(self._file_segments), encoding="utf-8")
+                self.banner(tr("banner.srt_saved", path=srt_path.name))
+            except Exception as exc:
+                self.banner(tr("banner.output_fail", err=exc), "error")
         if self._file_acc:
             try:
                 pyperclip.copy("\n".join(self._file_acc))
@@ -741,23 +1000,33 @@ class MainWindow(QMainWindow):
         self.output.set_mode(new["output_mode"])
         set_model_cache_size(new.get("model_cache_size", 2))
 
-        if any(new[k] != old[k] for k in ("hotkey", "hotkey_pause", "record_mode")):
-            try:
-                self.hotkeys.configure(new["hotkey"], new["hotkey_pause"],
-                                       new["record_mode"])
-                self.hotkeys.start()
-            except Exception as exc:
-                for k in ("hotkey", "hotkey_pause", "record_mode"):
-                    self.config[k] = old[k]
-                save_config(self.config)
-                self.hotkeys.configure(old["hotkey"], old["hotkey_pause"],
-                                       old["record_mode"])
-                self.resume_hotkey()
-                self.settings.reload_from_config()
-                self.banner(tr("banner.hotkey_fail", err=exc), "error")
-                return
+        if any(new[k] != old[k] for k in ("hotkey", "hotkey_pause", "hotkey_commands",
+                                          "record_mode")):
+            self.hotkeys.configure(new["hotkey"], new["hotkey_pause"],
+                                   new["hotkey_commands"], new["record_mode"])
+            self.resume_hotkey()   # уважает блокировку настроек
 
         self._cmd_processor = CommandProcessor(self.config.get("voice_commands", []))
+        self.engine.set_sleep_timeout(new.get("sleep_timeout", 20)
+                                      if new.get("wake_enabled") else 0)
+
+        # живая пересборка режимов при смене настроек
+        if self.engine.running:
+            if self.engine.mode == "wake":
+                if new.get("wake_enabled") or new.get("cmdmode_enabled"):
+                    self.engine.set_mode("wake", self._sleep_grammar())
+                else:
+                    self.engine.set_mode("dictation")
+                    self.engine.pause()
+                    self.rec_state = "paused"
+            elif self.engine.mode == "commands" and not new.get("cmdmode_enabled"):
+                if new.get("wake_enabled"):
+                    self.engine.set_mode("wake", self._sleep_grammar())
+                    self.rec_state = "sleeping"
+                else:
+                    self.engine.set_mode("dictation")
+                    self.engine.pause()
+                    self.rec_state = "paused"
 
         if new["autostart"] != old["autostart"]:
             ok, err = set_autostart(new["autostart"])
@@ -775,6 +1044,8 @@ class MainWindow(QMainWindow):
                                               "punct_backend")):
             self._load_punct()
         self._apply_pipeline()
+
+        self.hud.setVisible(bool(new.get("hud_enabled")))
 
         new_path = resolve_path(new["model_path"])
         if new_path != self._model_path:
@@ -814,6 +1085,14 @@ class MainWindow(QMainWindow):
     def suspend_hotkey(self):
         self.hotkeys.stop()
 
+    def resume_hotkey(self):
+        if self._settings_open:
+            return
+        try:
+            self.hotkeys.start()
+        except Exception as exc:
+            self.banner(tr("banner.hotkeys_inactive", err=exc), "error")
+
     # ---------- трей / выход ----------
     def show_from_tray(self):
         self.showNormal()
@@ -852,6 +1131,8 @@ class MainWindow(QMainWindow):
         self.hotkeys.stop()
         self.output.end_session()
         self.tray.hide()
+        if self.hud:
+            self.hud.hide()
         if self._transcriber is not None and self._transcriber.isRunning():
             self._transcriber.cancel()
             self._transcriber.wait(3000)

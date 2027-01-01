@@ -3,13 +3,26 @@
   "model_path": "models/vosk-model-small-ru-0.22",
   "device_index": 1,
   "output_mode": "typing",
-  "record_mode": "hold",
+  "record_mode": "toggle",
   "hotkey": "<ctrl>+<alt>+h",
   "hotkey_pause": "<ctrl>+<alt>+p",
+  "hotkey_commands": "<ctrl>+<alt>+c",
   "commands_enabled": false,
+  "cmdmode_enabled": false,
   "allow_console": false,
   "allow_launch": false,
-  "voice_commands": [],
+  "voice_commands": [
+    {
+      "action": "launch",
+      "phrase": "запусти блокнот",
+      "value": "C:/Windows/system32/notepad.exe"
+    },
+    {
+      "action": "launch",
+      "phrase": "запусти пэйнт",
+      "value": "C:/Windows/system32/mspaint.exe"
+    }
+  ],
   "model_cache_size": 2,
   "replacements_path": "",
   "numbers_enabled": true,
@@ -17,6 +30,17 @@
   "punct_enabled": true,
   "punct_model_path": "models/punct/sbert_punc_case_ru",
   "punct_backend": "sbert",
+  "wake_enabled": true,
+  "wake_phrase": "кактус",
+  "sleep_timeout": 5,
+  "hud_enabled": false,
+  "hud_pos": [
+    1233,
+    728
+  ],
+  "timestamps_enabled": false,
+  "srt_enabled": false,
+  "wav_record": false,
   "stats_enabled": true,
   "sound_enabled": true,
   "autostart": false,

@@ -8,12 +8,13 @@ import threading
 import time
 import wave
 from array import array
-from collections import OrderedDict
-from i18n import tr
+from collections import OrderedDict, deque
 
 import sounddevice as sd
 from vosk import Model, KaldiRecognizer, SetLogLevel
 from PySide6.QtCore import QObject, Signal, QThread
+
+from i18n import tr
 
 SetLogLevel(-1)
 
@@ -21,6 +22,9 @@ _MODEL_CACHE = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 MAX_CACHED_MODELS = 2
 
+WAV_PEAK = 0.01        # порог "есть звук" (доля от максимума int16)
+WAV_PREROLL = 5        # chunks до речи (~0.5 с при blocksize=1600)
+WAV_HANGOVER = 8       # chunks после речи (~0.8 с)
 
 def set_model_cache_size(n: int):
     global MAX_CACHED_MODELS
@@ -75,25 +79,45 @@ class AudioEngine(QObject):
     final = Signal(str)
     error = Signal(str)
     level = Signal(float)
+    sleep_phrase = Signal(str)
+    command_phrase = Signal(str)
+    sleep_timeout = Signal()
 
     def __init__(self, samplerate=16000, parent=None):
         super().__init__(parent)
         self.samplerate = samplerate
         self.model = None
-        self._rec = None
         self._stream = None
         self._thread = None
         self._queue = queue.Queue(maxsize=200)
         self._running = False
         self._paused = False
         self._last_partial = ""
+        self._mode = "dictation"          # dictation | wake | commands
+        self._grammar = None
+        self._words = False
+        self._wake_phrase = ""
+        self._sleep_timeout = 0.0
 
     @property
     def running(self):
         return self._running
 
+    @property
+    def mode(self):
+        return self._mode
+
     def set_model(self, model):
         self.model = model
+
+    def _make_rec(self):
+        if self._grammar:
+            rec = KaldiRecognizer(self.model, self.samplerate,
+                                  json.dumps(self._grammar, ensure_ascii=False))
+        else:
+            rec = KaldiRecognizer(self.model, self.samplerate)
+        rec.SetWords(self._words)
+        return rec
 
     def _put(self, item):
         try:
@@ -113,47 +137,119 @@ class AudioEngine(QObject):
             return
         self._put(bytes(indata))
 
-    def _worker(self, rec, q, model):
-        while True:
-            try:
-                data = q.get(timeout=0.05)
-            except queue.Empty:
-                if not self._running:
-                    break
-                continue
-            if data is None:
-                text = json.loads(rec.Result()).get("text", "").strip()
-                if text:
-                    self.final.emit(text)
-                self._last_partial = ""
-                continue
-            samples = array("h", data)
-            if samples:
-                peak = max(abs(min(samples)), abs(max(samples))) / 32768.0
-                self.level.emit(peak)
-            if rec.AcceptWaveform(data):
-                text = json.loads(rec.Result()).get("text", "").strip()
-                self._last_partial = ""
-                if text:
-                    self.final.emit(text)
-            else:
-                p = json.loads(rec.PartialResult()).get("partial", "")
-                if p and p != self._last_partial:
-                    self._last_partial = p
-                    self.partial.emit(p)
-        text = json.loads(rec.FinalResult()).get("text", "").strip()
-        if text:
+    def _dispatch(self, text, mode=None):
+        if not text:
+            return
+        mode = mode or self._mode
+        if mode == "dictation":
             self.final.emit(text)
-        self.level.emit(0.0)
+        elif mode == "wake":
+            self.sleep_phrase.emit(text)
+        elif mode == "commands":
+            self.command_phrase.emit(text)
 
-    def start(self, device=None) -> bool:
+    def _flush(self, rec, final=False, mode=None):
+        try:
+            raw = rec.FinalResult() if final else rec.Result()
+            self._dispatch(json.loads(raw).get("text", "").strip(), mode)
+        except Exception:
+            pass
+        self._last_partial = ""
+
+    def _worker(self, q, wav_path):
+        rec = self._make_rec()
+        mode = self._mode
+        wf = None
+        if wav_path:
+            try:
+                wf = wave.open(wav_path, "wb")
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(self.samplerate)
+            except Exception:
+                wf = None
+        preroll = deque(maxlen=WAV_PREROLL)
+        hangover = 0
+        last_voice = time.monotonic()
+        idle_fired = False
+        try:
+            while True:
+                try:
+                    item = q.get(timeout=0.05)
+                except queue.Empty:
+                    if not self._running:
+                        break
+                    item = "tick"
+                if item is None:
+                    self._flush(rec, mode=mode)
+                    continue
+                if isinstance(item, tuple):
+                    if item[0] == "mode":
+                        self._flush(rec, mode=mode)  # хвост фразы — в СТАРЫЙ режим
+                        mode = self._mode
+                        rec = self._make_rec()
+                        preroll.clear()
+                        hangover = 0
+                    last_voice = time.monotonic()
+                    idle_fired = False
+                    continue
+                if item != "tick":
+                    data = item
+                    samples = array("h", data)
+                    peak = (max(abs(min(samples)), abs(max(samples))) / 32768.0) \
+                        if samples else 0.0
+                    self.level.emit(peak)
+                    if wf:
+                        if peak >= WAV_PEAK:
+                            while preroll:
+                                wf.writeframes(preroll.popleft())
+                            wf.writeframes(data)
+                            hangover = WAV_HANGOVER
+                        elif hangover > 0:
+                            wf.writeframes(data)
+                            hangover -= 1
+                        else:
+                            preroll.append(data)
+                    if rec.AcceptWaveform(data):
+                        text = json.loads(rec.Result()).get("text", "").strip()
+                        if text:
+                            last_voice = time.monotonic()
+                            idle_fired = False
+                        self._last_partial = ""
+                        self._dispatch(text, mode)
+                    else:
+                        p = json.loads(rec.PartialResult()).get("partial", "")
+                        if p:
+                            last_voice = time.monotonic()
+                            idle_fired = False
+                            if mode == "dictation" and p != self._last_partial:
+                                self._last_partial = p
+                                self.partial.emit(p)
+                if (mode == "dictation" and self._sleep_timeout > 0
+                        and not self._paused and not idle_fired
+                        and time.monotonic() - last_voice > self._sleep_timeout):
+                    idle_fired = True
+                    self.sleep_timeout.emit()
+            self._flush(rec, final=True, mode=mode)
+        finally:
+            if wf:
+                try:
+                    wf.close()
+                except Exception:
+                    pass
+            self.level.emit(0.0)
+
+    def start(self, device=None, mode="dictation", grammar=None, wav_path=None,
+              sleep_timeout=0.0, words=False) -> bool:
         if self._running:
             return True
         if self.model is None:
             self.error.emit(tr("err.model_not_loaded"))
             return False
-        self._rec = KaldiRecognizer(self.model, self.samplerate)
-        self._rec.SetWords(False)
+        self._mode = mode
+        self._grammar = grammar
+        self._words = words
+        self._sleep_timeout = float(sleep_timeout)
         self._queue = queue.Queue(maxsize=200)
         self._last_partial = ""
         self._paused = False
@@ -169,11 +265,21 @@ class AudioEngine(QObject):
             self._stream = None
             self.error.emit(tr("err.mic_open", err=exc))
             return False
-        self._thread = threading.Thread(
-            target=self._worker, args=(self._rec, self._queue, self.model), daemon=True
-        )
+        self._thread = threading.Thread(target=self._worker,
+                                        args=(self._queue, wav_path), daemon=True)
         self._thread.start()
         return True
+
+    def set_mode(self, mode, grammar=None, words=False):
+        if not self._running:
+            return
+        self._mode = mode
+        self._grammar = grammar
+        self._words = words
+        self._put(("mode",))
+
+    def set_sleep_timeout(self, seconds):
+        self._sleep_timeout = float(seconds)
 
     def pause(self):
         if self._running and not self._paused:
@@ -182,6 +288,7 @@ class AudioEngine(QObject):
 
     def resume(self):
         self._paused = False
+        self._put(("idle",))
 
     def stop(self):
         if not self._running:
@@ -196,7 +303,6 @@ class AudioEngine(QObject):
                 pass
             self._stream = None
         self._thread = None
-        self._rec = None
 
     @staticmethod
     def list_input_devices():
@@ -259,7 +365,7 @@ class MicMonitor(QObject):
                         stream.close()
                     except Exception:
                         pass
-        self.error.emit(f"Не удалось включить мониторинг: {last}")
+        self.error.emit(f"Мониторинг: {last}")
         return False
 
     def stop(self):
@@ -297,7 +403,7 @@ class MicTest(QThread):
 
 
 class FileTranscriber(QThread):
-    text = Signal(str)
+    segment = Signal(str, float, float)   # text, start_sec, end_sec
     progress = Signal(int)
     failed = Signal(str)
 
@@ -309,6 +415,19 @@ class FileTranscriber(QThread):
 
     def cancel(self):
         self._cancel.set()
+
+    def _emit_result(self, rec, raw, clock):
+        obj = json.loads(raw)
+        text = obj.get("text", "").strip()
+        if not text:
+            return
+        words = obj.get("result") or []
+        if words:
+            start = float(words[0].get("start", clock))
+            end = float(words[-1].get("end", start))
+        else:
+            start, end = clock, clock
+        self.segment.emit(text, start, end)
 
     def run(self):
         tmp = None
@@ -323,8 +442,7 @@ class FileTranscriber(QThread):
             except Exception:
                 ffmpeg = shutil.which("ffmpeg")
                 if not ffmpeg:
-                    self.failed.emit("Нужен WAV 16 кГц/моно/16 бит, либо ffmpeg в PATH "
-                                     "для конвертации mp3/flac/ogg.")
+                    self.failed.emit(tr("err.wav_format"))
                     return
                 fd, tmp = tempfile.mkstemp(suffix=".wav")
                 os.close(fd)
@@ -335,33 +453,31 @@ class FileTranscriber(QThread):
                     capture_output=True, creationflags=flags,
                 )
                 if proc.returncode != 0:
-                    self.failed.emit("ffmpeg не смог сконвертировать файл.")
+                    self.failed.emit("ffmpeg: convert failed")
                     return
                 wf = wave.open(tmp, "rb")
             with wf:
                 total = max(wf.getnframes(), 1)
                 rec = KaldiRecognizer(self.model, 16000)
+                rec.SetWords(True)
                 done, last = 0, 0.0
                 while not self._cancel.is_set():
                     data = wf.readframes(4000)
                     if not data:
                         break
+                    clock = done / 16000.0
                     done += 4000
                     if rec.AcceptWaveform(data):
-                        t = json.loads(rec.Result()).get("text", "").strip()
-                        if t:
-                            self.text.emit(t)
+                        self._emit_result(rec, rec.Result(), clock)
                     now = time.monotonic()
                     if now - last > 0.3:
                         last = now
                         self.progress.emit(min(99, int(done * 100 / total)))
                 if not self._cancel.is_set():
-                    t = json.loads(rec.FinalResult()).get("text", "").strip()
-                    if t:
-                        self.text.emit(t)
+                    self._emit_result(rec, rec.FinalResult(), done / 16000.0)
                 self.progress.emit(100)
         except Exception as exc:
-            self.failed.emit(f"Ошибка файла: {exc}")
+            self.failed.emit(f"File error: {exc}")
         finally:
             if tmp:
                 try:

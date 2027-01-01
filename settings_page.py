@@ -6,7 +6,7 @@ from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
                                QPushButton, QLineEdit, QComboBox, QRadioButton,
                                QCheckBox, QProgressBar, QFileDialog, QSpinBox,
-                               QTabWidget, QApplication)
+                               QStackedWidget, QScrollArea, QButtonGroup, QApplication)
 
 import theme
 from config import resolve_path, DEFAULTS, CONFIG_PATH, BASE_DIR
@@ -24,9 +24,6 @@ TEST_DURATION = 3.0
 
 
 class _WheelGuard(QObject):
-    """Колесо мыши меняет значение только у сфокусированного виджета,
-    иначе событие уходит на прокрутку страницы."""
-
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Type.Wheel:
             fw = QApplication.focusWidget()
@@ -42,7 +39,8 @@ class SettingsPage(QWidget):
     def __init__(self, app):
         super().__init__()
         self.app = app
-        self._pending = {"record": DEFAULTS["hotkey"], "pause": DEFAULTS["hotkey_pause"]}
+        self._pending = {"record": DEFAULTS["hotkey"], "pause": DEFAULTS["hotkey_pause"],
+                         "commands": DEFAULTS["hotkey_commands"]}
         self._capture_target = "record"
         self._cmd_rows = []
         self._baseline = None
@@ -76,18 +74,36 @@ class SettingsPage(QWidget):
         v = QVBoxLayout(self)
         v.setSpacing(10)
 
-        self.tabs = QTabWidget()
-        self.tabs.addTab(self._tab_general(),
-                         theme.icon("fa5s.sliders-h", theme.ACCENT), tr("tab.general"))
-        self.tabs.addTab(self._tab_control(),
-                         theme.icon("fa5s.keyboard", theme.ACCENT), tr("tab.control"))
-        self.tabs.addTab(self._tab_dictation(),
-                         theme.icon("fa5s.pen", theme.ACCENT), tr("tab.dictation"))
-        self.tabs.addTab(self._tab_commands(),
-                         theme.icon("fa5s.terminal", theme.ACCENT), tr("tab.commands"))
-        self.tabs.addTab(self._tab_system(),
-                         theme.icon("fa5s.cogs", theme.ACCENT), tr("tab.system"))
-        v.addWidget(self.tabs, 1)
+        nav = QWidget()
+        nav.setStyleSheet("background: transparent;")
+        nh = QHBoxLayout(nav)
+        nh.setContentsMargins(0, 0, 0, 0)
+        nh.setSpacing(8)
+        self._nav_group = QButtonGroup(self)
+        self._nav_group.setExclusive(True)
+        self._nav_buttons = []
+        tabs = [("tab.main", "fa5s.sliders-h", self._page_main),
+                ("tab.dictation", "fa5s.pen", self._page_dictation),
+                ("tab.commands", "fa5s.terminal", self._page_commands),
+                ("tab.system", "fa5s.cogs", self._page_system)]
+        self.pages = QStackedWidget()
+        for i, (key, ic, builder) in enumerate(tabs):
+            b = QPushButton(theme.icon(ic, theme.MUTED), " " + tr(key))
+            b.setCheckable(True)
+            b.setProperty("nav", True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(lambda _, idx=i: self.pages.setCurrentIndex(idx))
+            self._nav_group.addButton(b, i)
+            self._nav_buttons.append(b)
+            nh.addWidget(b, 1)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidget(builder())
+            self.pages.addWidget(scroll)
+        self._nav_buttons[0].setChecked(True)
+        v.addWidget(nav)
+        v.addWidget(self.pages, 1)
 
         self.apply_btn = QPushButton(theme.icon("fa5s.save", theme.BG), " " + tr("btn.apply"))
         self.apply_btn.setProperty("accent", True)
@@ -101,7 +117,7 @@ class SettingsPage(QWidget):
                 w.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
                 w.installEventFilter(self._wheel_guard)
 
-    def _tab_general(self):
+    def _page_main(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setSpacing(10)
@@ -185,13 +201,6 @@ class SettingsPage(QWidget):
         hint.setProperty("muted", True)
         gv.addWidget(hint)
         v.addWidget(g)
-        v.addStretch(1)
-        return page
-
-    def _tab_control(self):
-        page = QWidget()
-        v = QVBoxLayout(page)
-        v.setSpacing(10)
 
         g = QGroupBox(tr("settings.group_output"))
         gv = QVBoxLayout(g)
@@ -220,6 +229,32 @@ class SettingsPage(QWidget):
         gv.addWidget(self.mode_hint)
         v.addWidget(g)
 
+        g = QGroupBox(tr("group.wake"))
+        gv = QVBoxLayout(g)
+        self.wake_cb = QCheckBox(tr("wake.enable"))
+        gv.addWidget(self.wake_cb)
+        self._wake_details = QWidget()
+        wv = QVBoxLayout(self._wake_details)
+        wv.setContentsMargins(0, 4, 0, 0)
+        row = QHBoxLayout()
+        self.wake_edit = QLineEdit()
+        self.wake_edit.setPlaceholderText(tr("wake.phrase_ph"))
+        row.addWidget(self.wake_edit, 1)
+        row.addWidget(QLabel(tr("wake.timeout")))
+        self.sleep_spin = QSpinBox()
+        self.sleep_spin.setRange(5, 300)
+        self.sleep_spin.setSuffix(" s")
+        self.sleep_spin.setFixedWidth(90)
+        row.addWidget(self.sleep_spin)
+        wv.addLayout(row)
+        hint = QLabel(tr("wake.hint"))
+        hint.setWordWrap(True)
+        hint.setProperty("muted", True)
+        wv.addWidget(hint)
+        gv.addWidget(self._wake_details)
+        self.wake_cb.toggled.connect(self._wake_details.setVisible)
+        v.addWidget(g)
+
         g = QGroupBox(tr("settings.group_hotkeys"))
         gv = QVBoxLayout(g)
         self.hotkey_edit = self._hotkey_row(gv, tr("hk.record"), "record", DEFAULTS["hotkey"])
@@ -232,7 +267,7 @@ class SettingsPage(QWidget):
         v.addStretch(1)
         return page
 
-    def _tab_dictation(self):
+    def _page_dictation(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setSpacing(10)
@@ -301,37 +336,51 @@ class SettingsPage(QWidget):
         gv.addWidget(self._punct_details)
         self.punct_cb.toggled.connect(self._punct_details.setVisible)
         v.addWidget(g)
+
+        g = QGroupBox(tr("group.recordio"))
+        gv = QVBoxLayout(g)
+        self.timestamps_cb = QCheckBox(tr("io.timestamps"))
+        self.srt_cb = QCheckBox(tr("io.srt"))
+        self.wav_cb = QCheckBox(tr("io.wav"))
+        for cb in (self.timestamps_cb, self.srt_cb, self.wav_cb):
+            gv.addWidget(cb)
+        hint = QLabel(tr("io.hint"))
+        hint.setWordWrap(True)
+        hint.setProperty("muted", True)
+        gv.addWidget(hint)
+        v.addWidget(g)
         v.addStretch(1)
         return page
 
-    def _tab_commands(self):
+    def _page_commands(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setSpacing(10)
 
         self.commands_cb = QCheckBox(tr("cmd.enable"))
         v.addWidget(self.commands_cb)
-        self._cmd_off_hint = QLabel(tr("cmd.disabled_hint"))
-        self._cmd_off_hint.setWordWrap(True)
-        self._cmd_off_hint.setProperty("muted", True)
-        v.addWidget(self._cmd_off_hint)
+        inline_hint = QLabel(tr("cmd.inline_hint"))
+        inline_hint.setWordWrap(True)
+        inline_hint.setProperty("muted", True)
+        v.addWidget(inline_hint)
 
-        self._cmd_details = QWidget()
-        cv = QVBoxLayout(self._cmd_details)
-        cv.setContentsMargins(0, 0, 0, 0)
-        cv.setSpacing(10)
-
-        g = QGroupBox(tr("cmd.group_perms"))
+        g = QGroupBox(tr("cmd.group_mode"))
         gv = QVBoxLayout(g)
-        self.console_cb = QCheckBox(tr("cmd.console"))
-        self.launch_cb = QCheckBox(tr("cmd.launch"))
-        gv.addWidget(self.console_cb)
-        gv.addWidget(self.launch_cb)
-        warn = QLabel(tr("cmd.warn"))
-        warn.setWordWrap(True)
-        warn.setStyleSheet(f"color: {theme.DANGER}; font-size: 12px;")
-        gv.addWidget(warn)
-        cv.addWidget(g)
+        self.cmdmode_cb = QCheckBox(tr("cmdmode.enable"))
+        gv.addWidget(self.cmdmode_cb)
+        self._cmdmode_details = QWidget()
+        mv = QVBoxLayout(self._cmdmode_details)
+        mv.setContentsMargins(0, 4, 0, 0)
+        self.commands_edit = self._hotkey_row(mv, tr("hk.commands"), "commands",
+                                              DEFAULTS["hotkey_commands"])
+        hint = QLabel(tr("cmdmode.hint"))
+        hint.setWordWrap(True)
+        hint.setProperty("muted", True)
+        mv.addWidget(hint)
+        gv.addWidget(self._cmdmode_details)
+        self.cmdmode_cb.toggled.connect(self._cmdmode_details.setVisible)
+        v.addWidget(g)
+        v.addStretch(1)
 
         g = QGroupBox(tr("cmd.group_list"))
         gv = QVBoxLayout(g)
@@ -345,26 +394,37 @@ class SettingsPage(QWidget):
         hint.setWordWrap(True)
         hint.setProperty("muted", True)
         gv.addWidget(hint)
-        cv.addWidget(g)
+        v.addWidget(g)
 
-        v.addWidget(self._cmd_details)
-        self.commands_cb.toggled.connect(self._sync_cmd_visibility)
-        v.addStretch(1)
+        g = QGroupBox(tr("cmd.group_perms"))
+        gv = QVBoxLayout(g)
+        self.console_cb = QCheckBox(tr("cmd.console"))
+        self.launch_cb = QCheckBox(tr("cmd.launch"))
+        gv.addWidget(self.console_cb)
+        gv.addWidget(self.launch_cb)
+        warn = QLabel(tr("cmd.warn"))
+        warn.setWordWrap(True)
+        warn.setStyleSheet(f"color: {theme.DANGER}; font-size: 12px;")
+        gv.addWidget(warn)
+        v.addWidget(g)
+
+
         return page
 
-    def _tab_system(self):
+    def _page_system(self):
         page = QWidget()
         v = QVBoxLayout(page)
         v.setSpacing(10)
 
         g = QGroupBox(tr("settings.group_behavior"))
         gv = QVBoxLayout(g)
+        self.hud_cb = QCheckBox(tr("misc.hud"))
         self.stats_cb = QCheckBox(tr("misc.stats"))
         self.sound_cb = QCheckBox(tr("misc.sound"))
         self.partial_cb = QCheckBox(tr("misc.partial"))
         self.autostart_cb = QCheckBox(tr("misc.autostart"))
         self.tray_cb = QCheckBox(tr("misc.tray"))
-        for cb in (self.stats_cb, self.sound_cb, self.partial_cb,
+        for cb in (self.hud_cb, self.stats_cb, self.sound_cb, self.partial_cb,
                    self.autostart_cb, self.tray_cb):
             gv.addWidget(cb)
         v.addWidget(g)
@@ -388,11 +448,6 @@ class SettingsPage(QWidget):
         d.mkdir(exist_ok=True)
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(d)))
 
-    def _sync_cmd_visibility(self, checked=None):
-        on = self.commands_cb.isChecked()
-        self._cmd_details.setVisible(on)
-        self._cmd_off_hint.setVisible(not on)
-
     def _hotkey_row(self, gv, label, target, default):
         row = QHBoxLayout()
         lbl = QLabel(label)
@@ -404,6 +459,12 @@ class SettingsPage(QWidget):
         rec = QPushButton(theme.icon("fa5s.keyboard", theme.ACCENT), " " + tr("btn.record_key"))
         rec.clicked.connect(lambda _, t=target: self._start_capture(t))
         row.addWidget(rec)
+        clear = QPushButton(theme.icon("fa5s.times", theme.MUTED), "")
+        clear.setProperty("compact", True)
+        clear.setFixedWidth(34)
+        clear.setToolTip(tr("hk.clear_tip"))
+        clear.clicked.connect(lambda _, t=target: self._reset_hotkey(t, ""))
+        row.addWidget(clear)
         reset = QPushButton(tr("btn.reset"))
         reset.setProperty("compact", True)
         reset.clicked.connect(lambda _, t=target, d=default: self._reset_hotkey(t, d))
@@ -553,9 +614,19 @@ class SettingsPage(QWidget):
 
     def _update_hotkey_hint(self):
         text = tr("hk.hint")
-        if is_bare(self._pending["record"]) or is_bare(self._pending["pause"]):
+        if any(is_bare(self._pending[k]) for k in ("record", "pause", "commands")):
             text += " " + tr("hk.hint_bare")
         self.hotkey_hint.setText(text)
+
+    def _capture_edit(self, target):
+        if isinstance(target, tuple):
+            return target[1]["val"]
+        return {"record": self.hotkey_edit, "pause": self.pause_edit,
+                "commands": self.commands_edit}[target]
+
+    def _show_hotkey(self, target):
+        val = self._pending.get(target, "")
+        self._capture_edit(target).setText(pretty(val) if val else tr("hk.none"))
 
     def _start_capture(self, target):
         self._capture_target = target
@@ -563,11 +634,6 @@ class SettingsPage(QWidget):
         self._capture_edit(target).setText(tr("hk.press"))
         self._capture_timeout.start(8000)
         self.capture.start()
-
-    def _capture_edit(self, target):
-        if isinstance(target, tuple):
-            return target[1]["val"]
-        return self.hotkey_edit if target == "record" else self.pause_edit
 
     def _capture_finished(self, combo):
         self._capture_timeout.stop()
@@ -579,13 +645,13 @@ class SettingsPage(QWidget):
             else:
                 self._pending[target] = combo
         if not isinstance(target, tuple):
-            self._capture_edit(target).setText(pretty(self._pending[target]))
+            self._show_hotkey(target)
         self._update_hotkey_hint()
         self.app.resume_hotkey()
 
     def _reset_hotkey(self, target, default):
         self._pending[target] = default
-        self._capture_edit(target).setText(pretty(default))
+        self._show_hotkey(target)
         self._update_hotkey_hint()
 
     # ---------- команды ----------
@@ -668,7 +734,9 @@ class SettingsPage(QWidget):
             "record_mode": "hold" if self.hold_cb.isChecked() else "toggle",
             "hotkey": self._pending["record"],
             "hotkey_pause": self._pending["pause"],
+            "hotkey_commands": self._pending["commands"],
             "commands_enabled": self.commands_cb.isChecked(),
+            "cmdmode_enabled": self.cmdmode_cb.isChecked(),
             "allow_console": self.console_cb.isChecked(),
             "allow_launch": self.launch_cb.isChecked(),
             "voice_commands": self._collect_commands(),
@@ -679,6 +747,13 @@ class SettingsPage(QWidget):
             "punct_enabled": self.punct_cb.isChecked(),
             "punct_model_path": self.punct_edit.text().strip(),
             "punct_backend": self.punct_backend.currentData(),
+            "wake_enabled": self.wake_cb.isChecked(),
+            "wake_phrase": " ".join(self.wake_edit.text().lower().split()),
+            "sleep_timeout": self.sleep_spin.value(),
+            "hud_enabled": self.hud_cb.isChecked(),
+            "timestamps_enabled": self.timestamps_cb.isChecked(),
+            "srt_enabled": self.srt_cb.isChecked(),
+            "wav_record": self.wav_cb.isChecked(),
             "stats_enabled": self.stats_cb.isChecked(),
             "sound_enabled": self.sound_cb.isChecked(),
             "autostart": self.autostart_cb.isChecked(),
@@ -701,8 +776,13 @@ class SettingsPage(QWidget):
         if not is_model_dir(resolve_path(s["model_path"])):
             self._validate_model()
             return tr("err.model_dir")
-        if s["hotkey"] == s["hotkey_pause"]:
+        keys = [k for k in (s["hotkey"], s["hotkey_pause"], s["hotkey_commands"]) if k]
+        if len(set(keys)) != len(keys):
             return tr("err.keys_same")
+        if s["wake_enabled"] and not s["wake_phrase"]:
+            return tr("err.wake_phrase")
+        if s["cmdmode_enabled"] and not s["voice_commands"]:
+            return tr("err.cmdmode_empty")
         if s["punct_enabled"] and not is_punct_dir(resolve_path(s["punct_model_path"])):
             return tr("err.punct_dir")
         seen = set()
@@ -740,7 +820,8 @@ class SettingsPage(QWidget):
 
     def reload_from_config(self):
         cfg = self.app.config
-        self.tabs.setCurrentIndex(0)
+        self.pages.setCurrentIndex(0)
+        self._nav_buttons[0].setChecked(True)
         i = self.lang_combo.findData(cfg.get("language", "ru"))
         self.lang_combo.setCurrentIndex(max(i, 0))
         self.model_edit.setText(cfg.get("model_path", ""))
@@ -760,14 +841,23 @@ class SettingsPage(QWidget):
         self.punct_edit.setText(cfg.get("punct_model_path", ""))
         i = self.punct_backend.findData(cfg.get("punct_backend", "auto"))
         self.punct_backend.setCurrentIndex(max(i, 0))
+        self.timestamps_cb.setChecked(bool(cfg.get("timestamps_enabled")))
+        self.srt_cb.setChecked(bool(cfg.get("srt_enabled")))
+        self.wav_cb.setChecked(bool(cfg.get("wav_record")))
         self.hold_cb.setChecked(cfg.get("record_mode") == "hold")
+        self.wake_cb.setChecked(bool(cfg.get("wake_enabled")))
+        self._wake_details.setVisible(self.wake_cb.isChecked())
+        self.wake_edit.setText(cfg.get("wake_phrase", ""))
+        self.sleep_spin.setValue(int(cfg.get("sleep_timeout", 20)))
         self._update_mode_hint()
-        self._pending["record"] = cfg.get("hotkey", DEFAULTS["hotkey"])
-        self._pending["pause"] = cfg.get("hotkey_pause", DEFAULTS["hotkey_pause"])
-        self.hotkey_edit.setText(pretty(self._pending["record"]))
-        self.pause_edit.setText(pretty(self._pending["pause"]))
+        for k, cfg_key in (("record", "hotkey"), ("pause", "hotkey_pause"),
+                           ("commands", "hotkey_commands")):
+            self._pending[k] = cfg.get(cfg_key, DEFAULTS[cfg_key])
+            self._show_hotkey(k)
         self._update_hotkey_hint()
         self.commands_cb.setChecked(bool(cfg.get("commands_enabled")))
+        self.cmdmode_cb.setChecked(bool(cfg.get("cmdmode_enabled")))
+        self._cmdmode_details.setVisible(self.cmdmode_cb.isChecked())
         self.console_cb.setChecked(bool(cfg.get("allow_console")))
         self.launch_cb.setChecked(bool(cfg.get("allow_launch")))
         for e in list(self._cmd_rows):
@@ -775,7 +865,7 @@ class SettingsPage(QWidget):
         for c in cfg.get("voice_commands", []):
             self._add_cmd_row(c.get("phrase", ""), c.get("action", "insert"),
                               c.get("value", ""))
-        self._sync_cmd_visibility()
+        self.hud_cb.setChecked(bool(cfg.get("hud_enabled")))
         self.stats_cb.setChecked(bool(cfg.get("stats_enabled")))
         self.sound_cb.setChecked(bool(cfg.get("sound_enabled")))
         self.autostart_cb.setChecked(is_autostart_enabled())
