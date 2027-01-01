@@ -1,6 +1,7 @@
 import ctypes
 import datetime
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -10,13 +11,33 @@ from config import BASE_DIR
 
 IS_WINDOWS = os.name == "nt"
 
+# ---- защита от самосрабатывания хоткеев на собственный ввод ----
+_INJECTING = False
+_LAST_END = 0.0
+
+
+def injection_active() -> bool:
+    return _INJECTING or (time.monotonic() - _LAST_END) < 0.12
+
+
+def _mark_start():
+    global _INJECTING
+    _INJECTING = True
+
+
+def _mark_end():
+    global _INJECTING, _LAST_END
+    _INJECTING = False
+    _LAST_END = time.monotonic()
+
+
 if IS_WINDOWS:
     from ctypes import wintypes as wt
 
     INPUT_KEYBOARD = 1
     KEYEVENTF_UNICODE = 0x0004
     KEYEVENTF_KEYUP = 0x0002
-    VK_CONTROL, VK_V = 0x11, 0x56
+    VK_CONTROL, VK_V, VK_RETURN, VK_BACK = 0x11, 0x56, 0x0D, 0x08
     user32 = ctypes.WinDLL("user32", use_last_error=True)
 
     class KEYBDINPUT(ctypes.Structure):
@@ -42,12 +63,15 @@ if IS_WINDOWS:
                      u=_INPUT_UNION(ki=KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags)))
 
     def _send(inputs):
-        arr = (INPUT * len(inputs))(*inputs)
-        if user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)) != len(inputs):
-            raise OSError("SendInput заблокирован (целевое окно запущено от администратора?)")
+        _mark_start()
+        try:
+            arr = (INPUT * len(inputs))(*inputs)
+            if user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT)) != len(inputs):
+                raise OSError("SendInput заблокирован (целевое окно запущено от администратора?)")
+        finally:
+            _mark_end()
 
     def type_unicode(text: str):
-        """Печать ЛЮБЫХ символов, включая кириллицу и emoji (суррогатные пары)."""
         inputs = []
         data = text.encode("utf-16-le")
         for i in range(0, len(data), 2):
@@ -62,42 +86,71 @@ if IS_WINDOWS:
                _key(vk=VK_V, flags=KEYEVENTF_KEYUP),
                _key(vk=VK_CONTROL, flags=KEYEVENTF_KEYUP)])
 
-    VK_RETURN = 0x0D
-
     def press_enter():
         _send([_key(vk=VK_RETURN), _key(vk=VK_RETURN, flags=KEYEVENTF_KEYUP)])
 
+    def press_backspace(count: int):
+        inputs = []
+        for _ in range(count):
+            inputs.append(_key(vk=VK_BACK))
+            inputs.append(_key(vk=VK_BACK, flags=KEYEVENTF_KEYUP))
+        for i in range(0, len(inputs), 100):
+            _send(inputs[i:i + 100])
 else:
     from pynput import keyboard as _kb
     _controller = _kb.Controller()
 
     def type_unicode(text: str):
-        _controller.type(text)
+        _mark_start()
+        try:
+            _controller.type(text)
+        finally:
+            _mark_end()
 
     def press_ctrl_v():
-        with _controller.pressed(_kb.Key.ctrl):
-            _controller.tap("v")
+        _mark_start()
+        try:
+            with _controller.pressed(_kb.Key.ctrl):
+                _controller.tap("v")
+        finally:
+            _mark_end()
 
     def press_enter():
-        _controller.tap(_kb.Key.enter)
+        _mark_start()
+        try:
+            _controller.tap(_kb.Key.enter)
+        finally:
+            _mark_end()
+
+    def press_backspace(count: int):
+        _mark_start()
+        try:
+            for _ in range(count):
+                _controller.tap(_kb.Key.backspace)
+        finally:
+            _mark_end()
 
 
 class TextOutput:
+    TAIL_LIMIT = 4000
+
     def __init__(self, mode="typing", output_dir=None):
         self.mode = mode
         self.output_dir = Path(output_dir) if output_dir else BASE_DIR / "output"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self._file = None
         self.current_file = None
+        self._tail = ""          # что реально напечатано/вставлено — для стирания
 
     def set_mode(self, mode):
         if mode != self.mode:
             self.end_session()
             self.mode = mode
+            self._tail = ""
 
     def start_session(self):
-        """Одна запись = один файл. Файл создаётся на старте, дальше — дозапись."""
         self.end_session()
+        self._tail = ""
         if self.mode == "file":
             name = datetime.datetime.now().strftime("transcript_%Y%m%d_%H%M%S.txt")
             self.current_file = self.output_dir / name
@@ -113,14 +166,19 @@ class TextOutput:
                 pass
             self._file = None
 
+    def _remember(self, s: str):
+        self._tail = (self._tail + s)[-self.TAIL_LIMIT:]
+
     def send(self, text: str):
         text = text.strip()
         if not text:
             return
         if self.mode == "typing":
             type_unicode(text + " ")
+            self._remember(text + " ")
         elif self.mode == "paste":
             self._paste(text + " ")
+            self._remember(text + " ")
         elif self.mode == "clipboard":
             pyperclip.copy(text)
         elif self.mode == "file":
@@ -130,8 +188,7 @@ class TextOutput:
         else:
             raise ValueError(f"Неизвестный режим вывода: {self.mode}")
 
-    def send_raw(self, text):
-        """Вставка без завершающего пробела; '\\n' = Enter."""
+    def send_raw(self, text: str):
         if not text:
             return
         if self.mode == "typing":
@@ -141,14 +198,54 @@ class TextOutput:
                     press_enter()
                 if part:
                     type_unicode(part)
+            self._remember(text)
         elif self.mode == "paste":
             self._paste(text)
+            self._remember(text)
         elif self.mode == "clipboard":
             pyperclip.copy(text)
         elif self.mode == "file":
             if self._file is None:
                 self.start_session()
             self._file.write(text + "\n")
+
+    def erase_words(self, n: int) -> int:
+        """Стереть N последних слов, выведенных программой. -1 = режим не поддерживает."""
+        n = max(1, int(n))
+        if self.mode == "clipboard":
+            return -1
+        if self.mode == "file":
+            if self._file is None or self.current_file is None:
+                return 0
+            try:
+                self._file.flush()
+                content = self.current_file.read_text(encoding="utf-8")
+            except Exception:
+                return 0
+            tokens = list(re.finditer(r"\S+", content))
+            if not tokens:
+                return 0
+            take = min(n, len(tokens))
+            cut = tokens[-take].start()
+            erased = take
+            try:
+                self._file.seek(0)
+                self._file.truncate()
+                self._file.write(content[:cut])
+                self._file.flush()
+            except Exception:
+                return 0
+            return erased
+        tokens = list(re.finditer(r"\S+", self._tail))
+        if not tokens:
+            return 0
+        take = min(n, len(tokens))
+        cut = tokens[-take].start()
+        count = len(self._tail) - cut
+        if count > 0:
+            press_backspace(count)
+        self._tail = self._tail[:cut]
+        return take
 
     def _paste(self, text):
         try:

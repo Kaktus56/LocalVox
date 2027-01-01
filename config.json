@@ -5,17 +5,12 @@
   "record_mode": "hold",
   "hotkey": "<ctrl>+<alt>+h",
   "hotkey_pause": "<ctrl>+<alt>+p",
-  "commands_enabled": true,
+  "commands_enabled": false,
   "allow_console": false,
-  "voice_commands": [
-    {
-      "action": "insert",
-      "phrase": "заголовок",
-      "value": ".##"
-    }
-  ],
+  "voice_commands": [],
+  "model_cache_size": 2,
   "sound_enabled": true,
   "autostart": false,
-  "partial_updates": false,
+  "partial_updates": true,
   "minimize_to_tray": true
 }

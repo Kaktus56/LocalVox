@@ -3,6 +3,7 @@ import subprocess
 ACTIONS = [
     ("insert", "Написать текст"),
     ("newline", "Перенос строки (Enter)"),
+    ("erase", "Стереть N слов"),
     ("pause", "Пауза записи"),
     ("stop", "Остановить запись"),
     ("console", "Команда консоли (опасно)"),
@@ -10,8 +11,6 @@ ACTIONS = [
 
 
 class CommandProcessor:
-    """Матчинг по словам, длинные фразы приоритетнее коротких."""
-
     def __init__(self, commands):
         self.commands = []
         for c in commands or []:
@@ -25,7 +24,6 @@ class CommandProcessor:
         self.commands.sort(key=lambda c: -len(c["words"]))
 
     def process(self, text):
-        """[("text", str) | ("action", cmd)] — исходный регистр текста сохраняется."""
         original = text.split()
         lowered = [w.lower() for w in original]
         out, buf, i = [], [], 0
@@ -53,4 +51,4 @@ class CommandProcessor:
 def run_console(value):
     value = value.strip()
     if value:
-        subprocess.Popen(value, shell=True)   # не блокирует UI
+        subprocess.Popen(value, shell=True)

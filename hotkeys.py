@@ -1,5 +1,9 @@
+import os
+
 from pynput import keyboard
 from PySide6.QtCore import QObject, Signal
+
+from text_output import injection_active
 
 _MODS = {}
 for _names, _tag in [
@@ -14,14 +18,13 @@ for _names, _tag in [
             _MODS[_k] = _tag
 
 _ORDER = ["<ctrl>", "<alt>", "<shift>", "<cmd>"]
-_ALLOWED_BARE = {f"<f{i}>" for i in range(1, 25)} | {"<pause>", "<print_screen>", "<scroll_lock>"}
 _PRETTY = {"ctrl": "Ctrl", "alt": "Alt", "shift": "Shift", "cmd": "Win",
            "space": "Space", "tab": "Tab", "enter": "Enter", "esc": "Esc",
-           "backspace": "Backspace"}
+           "backspace": "Backspace", "caps_lock": "CapsLock"}
+_LLKHF_INJECTED = 0x10 | 0x02
 
 
 def format_key(key):
-    """Каноническое имя по vk: Ctrl+H даёт char='\\x08', Shift+H — 'H', но vk у обоих 72."""
     if isinstance(key, keyboard.KeyCode):
         vk = key.vk
         if vk is not None:
@@ -40,6 +43,7 @@ def format_key(key):
 
 
 def normalize_combo(combo):
+    """Теперь допускает и одиночную клавишу (букву, F-клавишу, CapsLock…)."""
     if not combo:
         return None
     parts = [p.strip().lower() for p in combo.split("+") if p.strip()]
@@ -56,16 +60,17 @@ def normalize_combo(combo):
         fixed.append(p)
     mains = [t for t in fixed if t not in _ORDER]
     if len(mains) != 1:
-        return None                       # ровно одна «основная» клавиша
-    has_mod = any(t in _ORDER for t in fixed)
-    if not has_mod and mains[0] not in _ALLOWED_BARE:
-        return None                       # голая буква перехватывала бы весь ввод
+        return None
     combo = "+".join(fixed)
     try:
         keyboard.HotKey.parse(combo)
         return combo
     except Exception:
         return None
+
+
+def is_bare(combo: str) -> bool:
+    return bool(combo) and not any(t in _ORDER for t in combo.split("+"))
 
 
 def pretty(combo: str) -> str:
@@ -86,9 +91,24 @@ def _split(combo):
     return mods, main
 
 
+def _main_vk(main):
+    if len(main) == 1:
+        if main.isalpha():
+            return ord(main.upper())
+        if main.isdigit():
+            return ord(main)
+        if main == " ":
+            return 0x20
+        return None
+    k = getattr(keyboard.Key, main[1:-1], None)
+    if k is not None:
+        return getattr(k.value, "vk", None)
+    return None
+
+
 class HotkeyManager(QObject):
-    record_triggered = Signal()   # toggle: вкл/выкл записи
-    pause_triggered = Signal()    # toggle: пауза; hold: полный стоп
+    record_triggered = Signal()
+    pause_triggered = Signal()
     hold_pressed = Signal()
     hold_released = Signal()
 
@@ -104,6 +124,7 @@ class HotkeyManager(QObject):
         self._pause_active = False
         self._rec = (frozenset(), "")
         self._pause = None
+        self._suppress_vks = set()
 
     def configure(self, record, pause, mode):
         self.record_combo = record
@@ -115,6 +136,15 @@ class HotkeyManager(QObject):
             return False
         mods, main = spec
         return mods <= self._mods and main in self._keys
+
+    def _win_filter(self, msg, data):
+        # одиночная клавиша-хоткей не должна печататься в активном окне
+        try:
+            if not (data.flags & _LLKHF_INJECTED) and data.vkCode in self._suppress_vks:
+                self._listener.suppress_event()
+        except Exception:
+            pass
+        return True
 
     def start(self):
         self.stop()
@@ -131,11 +161,24 @@ class HotkeyManager(QObject):
         self.record_combo, self.pause_combo = rec, pause
         self._rec = _split(rec)
         self._pause = _split(pause) if pause else None
-        self._listener = keyboard.Listener(on_press=self._on_press, on_release=self._on_release)
+        self._suppress_vks = set()
+        if os.name == "nt":
+            for combo in (rec, pause):
+                if combo and is_bare(combo):
+                    vk = _main_vk(_split(combo)[1])
+                    if vk:
+                        self._suppress_vks.add(vk)
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["win32_event_filter"] = self._win_filter
+        self._listener = keyboard.Listener(
+            on_press=self._on_press, on_release=self._on_release, **kwargs)
         self._listener.daemon = True
         self._listener.start()
 
     def _on_press(self, key):
+        if injection_active():
+            return
         if key in _MODS:
             self._mods.add(_MODS[key])
         else:
@@ -153,6 +196,8 @@ class HotkeyManager(QObject):
             self.pause_triggered.emit()
 
     def _on_release(self, key):
+        if injection_active():
+            return
         if key in _MODS:
             self._mods.discard(_MODS[key])
         else:
@@ -176,14 +221,14 @@ class HotkeyManager(QObject):
         if self._rec_active:
             self._rec_active = False
             if self.mode == "hold":
-                self.hold_released.emit()   # запись не «залипает» при выключении слушателя
+                self.hold_released.emit()
         self._pause_active = False
         self._mods.clear()
         self._keys.clear()
 
 
 class HotkeyCapture(QObject):
-    captured = Signal(str)   # "" = отмена
+    captured = Signal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -193,6 +238,14 @@ class HotkeyCapture(QObject):
 
     def is_active(self):
         return self._listener is not None and not self._done
+
+    def _win_filter(self, msg, data):
+        try:
+            if not (data.flags & _LLKHF_INJECTED):
+                self._listener.suppress_event()   # во время записи комбинации ничего не печатаем
+        except Exception:
+            pass
+        return True
 
     def start(self):
         self.stop()
@@ -220,7 +273,10 @@ class HotkeyCapture(QObject):
             if key in _MODS:
                 self._mods.discard(_MODS[key])
 
-        self._listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        kwargs = {}
+        if os.name == "nt":
+            kwargs["win32_event_filter"] = self._win_filter
+        self._listener = keyboard.Listener(on_press=on_press, on_release=on_release, **kwargs)
         self._listener.daemon = True
         self._listener.start()
 

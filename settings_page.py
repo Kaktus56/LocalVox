@@ -1,14 +1,15 @@
 import time
+from pathlib import Path
 
 from PySide6.QtCore import QTimer, Signal
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLabel,
                                QPushButton, QLineEdit, QComboBox, QRadioButton,
-                               QCheckBox, QProgressBar, QFileDialog)
+                               QCheckBox, QProgressBar, QFileDialog, QSpinBox)
 
 import theme
 from config import resolve_path, DEFAULTS, CONFIG_PATH
-from audio_engine import AudioEngine, MicTest, is_model_dir
-from hotkeys import HotkeyCapture, pretty
+from audio_engine import AudioEngine, MicTest, is_model_dir, cached_models
+from hotkeys import HotkeyCapture, pretty, is_bare
 from voice_commands import ACTIONS
 from autostart import is_autostart_enabled
 
@@ -21,8 +22,11 @@ OUTPUT_DESCS = {
 HINT_TOGGLE = ("Обычный режим: клавиша записи включает/выключает запись, "
                "клавиша паузы ставит и снимает паузу.")
 HINT_HOLD = ("Hold-to-speak: зажмите клавишу записи — идёт запись; отпустили — пауза, "
-             "недосказанная фраза дописывается. Клавиша паузы полностью завершает запись.")
+             "недосказанная фраза дописывается. Клавиша паузы полностью завершает запись. "
+             "Удобно назначить одиночную клавишу (CapsLock, F-клавиша, боковая кнопка мыши).")
 TEST_DURATION = 3.0
+VALUE_HINTS = {"insert": "текст, напр. «.»", "console": "команда, напр. notepad",
+               "erase": "число слов, напр. 2"}
 
 
 class SettingsPage(QWidget):
@@ -34,6 +38,7 @@ class SettingsPage(QWidget):
         self._pending = {"record": DEFAULTS["hotkey"], "pause": DEFAULTS["hotkey_pause"]}
         self._capture_target = "record"
         self._cmd_rows = []
+        self._baseline = None
         self._build()
 
         self.capture = HotkeyCapture(parent=self)
@@ -49,17 +54,22 @@ class SettingsPage(QWidget):
         self._test_tick.setInterval(100)
         self._test_tick.timeout.connect(self._update_test_label)
 
+        self._dirty_tick = QTimer(self)
+        self._dirty_tick.setInterval(400)
+        self._dirty_tick.timeout.connect(self._update_apply_label)
+        self._dirty_tick.start()
+
         self.app.monitor.level.connect(
             lambda v: self.monitor_level.setValue(min(100, int(v * 100))))
         self.app.monitor.error.connect(self._monitor_error)
         self.reload_from_config()
+        SettingsPage.__init__
 
     # ---------- построение ----------
     def _build(self):
         v = QVBoxLayout(self)
         v.setSpacing(10)
 
-        # Модель
         g = QGroupBox("Модель Vosk")
         gv = QVBoxLayout(g)
         row = QHBoxLayout()
@@ -82,15 +92,29 @@ class SettingsPage(QWidget):
         self.model_status = QLabel("")
         self.model_status.setProperty("muted", True)
         gv.addWidget(self.model_status)
+        row = QHBoxLayout()
+        lbl = QLabel("Моделей в RAM-кеше:")
+        row.addWidget(lbl)
+        self.cache_spin = QSpinBox()
+        self.cache_spin.setRange(1, 4)
+        self.cache_spin.setToolTip("Сколько загруженных моделей держать в памяти для "
+                                   "мгновенного переключения. Large ≈ 2 ГБ RAM на модель.")
+        self.cache_spin.setFixedWidth(70)
+        row.addWidget(self.cache_spin)
+        self.cache_status = QLabel("")
+        self.cache_status.setProperty("muted", True)
+        self.cache_status.setWordWrap(True)
+        row.addWidget(self.cache_status, 1)
+        gv.addLayout(row)
         v.addWidget(g)
 
-        # Микрофон
         g = QGroupBox("Микрофон")
         gv = QVBoxLayout(g)
         row = QHBoxLayout()
         self.device_combo = QComboBox()
         row.addWidget(self.device_combo, 1)
         refresh = QPushButton(theme.icon("fa5s.sync-alt", theme.ACCENT), "")
+        refresh.setProperty("compact", True)
         refresh.setFixedWidth(40)
         refresh.setToolTip("Обновить список устройств")
         refresh.clicked.connect(self._refresh_devices)
@@ -121,7 +145,6 @@ class SettingsPage(QWidget):
         gv.addWidget(hint)
         v.addWidget(g)
 
-        # Вывод
         g = QGroupBox("Вывод текста")
         gv = QVBoxLayout(g)
         self.output_radios = {}
@@ -139,7 +162,6 @@ class SettingsPage(QWidget):
         gv.addWidget(self.output_desc)
         v.addWidget(g)
 
-        # Режим записи — ДО горячих клавиш
         g = QGroupBox("Режим записи")
         gv = QVBoxLayout(g)
         self.hold_cb = QCheckBox("Hold-to-speak — запись, пока клавиша зажата")
@@ -151,19 +173,16 @@ class SettingsPage(QWidget):
         gv.addWidget(self.mode_hint)
         v.addWidget(g)
 
-        # Горячие клавиши
         g = QGroupBox("Горячие клавиши")
         gv = QVBoxLayout(g)
         self.hotkey_edit = self._hotkey_row(gv, "Запись:", "record", DEFAULTS["hotkey"])
         self.pause_edit = self._hotkey_row(gv, "Пауза / Стоп:", "pause", DEFAULTS["hotkey_pause"])
-        hint = QLabel("Нужен модификатор (Ctrl/Alt/Shift) либо F-клавиша. "
-                      "Клавиши записи и паузы должны различаться.")
-        hint.setWordWrap(True)
-        hint.setProperty("muted", True)
-        gv.addWidget(hint)
+        self.hotkey_hint = QLabel("")
+        self.hotkey_hint.setWordWrap(True)
+        self.hotkey_hint.setProperty("muted", True)
+        gv.addWidget(self.hotkey_hint)
         v.addWidget(g)
 
-        # Голосовые команды
         g = QGroupBox("Голосовые команды")
         gv = QVBoxLayout(g)
         self.commands_cb = QCheckBox("Реагировать на слова-команды в распознанном тексте")
@@ -182,14 +201,15 @@ class SettingsPage(QWidget):
         add.clicked.connect(lambda: self._add_cmd_row())
         gv.addWidget(add)
         hint = QLabel("Примеры: «знак точка» → написать «.»; «новая строка» → Enter; "
-                      "«стоп запись» → остановить. Совет: двусловные фразы реже "
-                      "срабатывают случайно при обычной диктовке.")
+                      "«стереть два» → стереть 2 слова; «стоп запись» → остановить. "
+                      "«Стереть N слов» удаляет последние слова, выведенные программой "
+                      "Backspace'ом (в режиме файла — правит файл). Двусловные фразы "
+                      "реже срабатывают случайно.")
         hint.setWordWrap(True)
         hint.setProperty("muted", True)
         gv.addWidget(hint)
         v.addWidget(g)
 
-        # Прочее
         g = QGroupBox("Прочее")
         gv = QVBoxLayout(g)
         self.sound_cb = QCheckBox("Звуковой сигнал при старте/остановке записи")
@@ -204,11 +224,11 @@ class SettingsPage(QWidget):
         gv.addWidget(cfg_label)
         v.addWidget(g)
 
-        apply = QPushButton(theme.icon("fa5s.save", theme.BG), " Применить настройки")
-        apply.setProperty("accent", True)
-        apply.setFixedHeight(42)
-        apply.clicked.connect(self._apply)
-        v.addWidget(apply)
+        self.apply_btn = QPushButton(theme.icon("fa5s.save", theme.BG), " Применить настройки")
+        self.apply_btn.setProperty("accent", True)
+        self.apply_btn.setFixedHeight(42)
+        self.apply_btn.clicked.connect(self._apply)
+        v.addWidget(self.apply_btn)
         v.addStretch(1)
 
     def _hotkey_row(self, gv, label, target, default):
@@ -223,6 +243,7 @@ class SettingsPage(QWidget):
         rec.clicked.connect(lambda _, t=target: self._start_capture(t))
         row.addWidget(rec)
         reset = QPushButton("Сброс")
+        reset.setProperty("compact", True)
         reset.clicked.connect(lambda _, t=target, d=default: self._reset_hotkey(t, d))
         row.addWidget(reset)
         gv.addLayout(row)
@@ -238,6 +259,10 @@ class SettingsPage(QWidget):
         ok = is_model_dir(resolve_path(self.model_edit.text().strip()))
         self.model_status.setText("Модель найдена ✓" if ok else "Модель не найдена")
         self.model_status.setStyleSheet(f"color: {theme.OK if ok else theme.DANGER};")
+
+    def refresh_cache_status(self):
+        names = [Path(p).name for p in cached_models()]
+        self.cache_status.setText("В кеше: " + ", ".join(names) if names else "Кеш пуст")
 
     # ---------- микрофон ----------
     def _refresh_devices(self):
@@ -317,12 +342,22 @@ class SettingsPage(QWidget):
     # ---------- режим / клавиши ----------
     def _update_mode_hint(self, *_):
         self.mode_hint.setText(HINT_HOLD if self.hold_cb.isChecked() else HINT_TOGGLE)
+        self._update_hotkey_hint()
+
+    def _update_hotkey_hint(self):
+        text = ("Можно назначить комбинацию (Ctrl/Alt/Shift + клавиша) или одиночную "
+                "клавишу. Клавиши записи и паузы должны различаться.")
+        if is_bare(self._pending["record"]) or is_bare(self._pending["pause"]):
+            text += (" Одиночная клавиша перехватывается приложением и не печатается "
+                     "в других окнах (Windows). Чтобы не потерять букву для диктовки, "
+                     "выберите редкую клавишу: CapsLock, F9, ScrollLock.")
+        self.hotkey_hint.setText(text)
 
     def _start_capture(self, target):
         self._capture_target = target
         self.app.suspend_hotkey()
         edit = self.hotkey_edit if target == "record" else self.pause_edit
-        edit.setText("Нажмите комбинацию… (Esc — отмена)")
+        edit.setText("Нажмите клавишу или комбинацию… (Esc — отмена)")
         self._capture_timeout.start(8000)
         self.capture.start()
 
@@ -333,12 +368,14 @@ class SettingsPage(QWidget):
             self._pending[self._capture_target] = combo
         edit = self.hotkey_edit if self._capture_target == "record" else self.pause_edit
         edit.setText(pretty(self._pending[self._capture_target]))
+        self._update_hotkey_hint()
         self.app.resume_hotkey()
 
     def _reset_hotkey(self, target, default):
         self._pending[target] = default
         edit = self.hotkey_edit if target == "record" else self.pause_edit
         edit.setText(pretty(default))
+        self._update_hotkey_hint()
 
     # ---------- команды ----------
     def _add_cmd_row(self, phrase="", action="insert", value=""):
@@ -352,8 +389,8 @@ class SettingsPage(QWidget):
             cb.addItem(label, key)
         cb.setCurrentIndex(max(cb.findData(action), 0))
         val = QLineEdit(value)
-        val.setPlaceholderText("текст / команда")
         dele = QPushButton(theme.icon("fa5s.trash", theme.DANGER), "")
+        dele.setProperty("compact", True)
         dele.setFixedWidth(36)
         row.addWidget(ph, 2)
         row.addWidget(cb, 2)
@@ -361,7 +398,9 @@ class SettingsPage(QWidget):
         row.addWidget(dele)
 
         def sync(*_):
-            val.setEnabled(cb.currentData() in ("insert", "console"))
+            a = cb.currentData()
+            val.setEnabled(a in VALUE_HINTS)
+            val.setPlaceholderText(VALUE_HINTS.get(a, "—"))
 
         cb.currentIndexChanged.connect(sync)
         sync()
@@ -377,22 +416,74 @@ class SettingsPage(QWidget):
             entry["w"].deleteLater()
 
     def _collect_commands(self):
-        result, seen = [], set()
+        result = []
         for e in self._cmd_rows:
             phrase = " ".join(e["ph"].text().lower().split())
             if not phrase:
                 continue
-            action = e["cb"].currentData()
-            value = e["val"].text().strip()
-            if action in ("insert", "console") and not value:
-                self.app.banner(f"Для команды «{phrase}» не задан текст/команда", "error")
-                return None
-            if phrase in seen:
-                self.app.banner(f"Фраза «{phrase}» повторяется", "error")
-                return None
-            seen.add(phrase)
-            result.append({"phrase": phrase, "action": action, "value": value})
+            result.append({"phrase": phrase, "action": e["cb"].currentData(),
+                           "value": e["val"].text().strip()})
         return result
+
+    # ---------- состояние / dirty ----------
+    def collect_state(self) -> dict:
+        return {
+            "model_path": self.model_edit.text().strip(),
+            "device_index": self.device_combo.currentData(),
+            "output_mode": next((m for m, r in self.output_radios.items() if r.isChecked()), "typing"),
+            "record_mode": "hold" if self.hold_cb.isChecked() else "toggle",
+            "hotkey": self._pending["record"],
+            "hotkey_pause": self._pending["pause"],
+            "commands_enabled": self.commands_cb.isChecked(),
+            "allow_console": self.console_cb.isChecked(),
+            "voice_commands": self._collect_commands(),
+            "model_cache_size": self.cache_spin.value(),
+            "sound_enabled": self.sound_cb.isChecked(),
+            "autostart": self.autostart_cb.isChecked(),
+            "partial_updates": self.partial_cb.isChecked(),
+            "minimize_to_tray": self.tray_cb.isChecked(),
+        }
+
+    def is_dirty(self) -> bool:
+        return self._baseline is not None and self.collect_state() != self._baseline
+
+    def mark_saved(self, state=None):
+        self._baseline = state if state is not None else self.collect_state()
+        self._update_apply_label()
+
+    def _update_apply_label(self):
+        self.apply_btn.setText(" Применить настройки • есть изменения"
+                               if self.is_dirty() else " Применить настройки")
+
+    def _validate_state(self, s):
+        if not is_model_dir(resolve_path(s["model_path"])):
+            self._validate_model()
+            return "Укажите корректную папку модели"
+        if s["hotkey"] == s["hotkey_pause"]:
+            return "Клавиши записи и паузы не должны совпадать"
+        seen = set()
+        for c in s["voice_commands"]:
+            if c["action"] in ("insert", "console") and not c["value"]:
+                return f"Для команды «{c['phrase']}» не задан текст/команда"
+            if c["action"] == "erase" and (not c["value"].isdigit() or int(c["value"]) < 1):
+                return f"Для «{c['phrase']}» укажите число слов ≥ 1"
+            if c["phrase"] in seen:
+                return f"Фраза «{c['phrase']}» повторяется"
+            seen.add(c["phrase"])
+        return None
+
+    def try_apply(self) -> bool:
+        state = self.collect_state()
+        err = self._validate_state(state)
+        if err:
+            self.app.banner(err, "error")
+            return False
+        self.apply_requested.emit(state)
+        self.mark_saved(state)
+        return True
+
+    def _apply(self):
+        self.try_apply()
 
     # ---------- прочее ----------
     def _update_output_desc(self, *_):
@@ -405,6 +496,8 @@ class SettingsPage(QWidget):
         cfg = self.app.config
         self.model_edit.setText(cfg.get("model_path", ""))
         self._validate_model()
+        self.cache_spin.setValue(int(cfg.get("model_cache_size", 2)))
+        self.refresh_cache_status()
         self._refresh_devices()
         r = self.output_radios.get(cfg.get("output_mode", "typing"))
         if r:
@@ -416,6 +509,7 @@ class SettingsPage(QWidget):
         self._pending["pause"] = cfg.get("hotkey_pause", DEFAULTS["hotkey_pause"])
         self.hotkey_edit.setText(pretty(self._pending["record"]))
         self.pause_edit.setText(pretty(self._pending["pause"]))
+        self._update_hotkey_hint()
         self.commands_cb.setChecked(bool(cfg.get("commands_enabled")))
         self.console_cb.setChecked(bool(cfg.get("allow_console")))
         for e in list(self._cmd_rows):
@@ -427,6 +521,7 @@ class SettingsPage(QWidget):
         self.partial_cb.setChecked(bool(cfg.get("partial_updates", True)))
         self.tray_cb.setChecked(bool(cfg.get("minimize_to_tray", True)))
         self.sync_monitor()
+        self.mark_saved()
 
     def on_leave(self):
         if self.capture.is_active():
@@ -434,32 +529,3 @@ class SettingsPage(QWidget):
         if self.app.monitor.active:
             self.app.monitor.stop()
             self.sync_monitor()
-
-    def _apply(self):
-        path = self.model_edit.text().strip()
-        if not is_model_dir(resolve_path(path)):
-            self._validate_model()
-            self.app.banner("Укажите корректную папку модели", "error")
-            return
-        if self._pending["record"] == self._pending["pause"]:
-            self.app.banner("Клавиши записи и паузы не должны совпадать", "error")
-            return
-        cmds = self._collect_commands()
-        if cmds is None:
-            return
-        mode = next((m for m, r in self.output_radios.items() if r.isChecked()), "typing")
-        self.apply_requested.emit({
-            "model_path": path,
-            "device_index": self.device_combo.currentData(),
-            "output_mode": mode,
-            "record_mode": "hold" if self.hold_cb.isChecked() else "toggle",
-            "hotkey": self._pending["record"],
-            "hotkey_pause": self._pending["pause"],
-            "commands_enabled": self.commands_cb.isChecked(),
-            "allow_console": self.console_cb.isChecked(),
-            "voice_commands": cmds,
-            "sound_enabled": self.sound_cb.isChecked(),
-            "autostart": self.autostart_cb.isChecked(),
-            "partial_updates": self.partial_cb.isChecked(),
-            "minimize_to_tray": self.tray_cb.isChecked(),
-        })

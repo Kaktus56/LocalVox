@@ -14,11 +14,24 @@ import sounddevice as sd
 from vosk import Model, KaldiRecognizer, SetLogLevel
 from PySide6.QtCore import QObject, Signal, QThread
 
-SetLogLevel(-1)  # убираем LOG-спам Vosk в консоль (поставьте 0 для отладки)
+SetLogLevel(-1)
 
-_MODEL_CACHE = OrderedDict()   # path -> Model, кеш из 2 последних моделей
+_MODEL_CACHE = OrderedDict()
 _CACHE_LOCK = threading.Lock()
 MAX_CACHED_MODELS = 2
+
+
+def set_model_cache_size(n: int):
+    global MAX_CACHED_MODELS
+    MAX_CACHED_MODELS = max(1, min(4, int(n)))
+    with _CACHE_LOCK:
+        while len(_MODEL_CACHE) > MAX_CACHED_MODELS:
+            _MODEL_CACHE.popitem(last=False)
+
+
+def cached_models():
+    with _CACHE_LOCK:
+        return list(_MODEL_CACHE.keys())
 
 
 def is_model_dir(path: str) -> bool:
@@ -34,7 +47,6 @@ def get_cached_model(path: str):
 
 
 class ModelLoader(QThread):
-    """Фоновая загрузка модели. UI не блокируется."""
     loaded = Signal(object, str)
     failed = Signal(str)
 
@@ -87,7 +99,7 @@ class AudioEngine(QObject):
             self._queue.put_nowait(item)
         except queue.Full:
             try:
-                self._queue.get_nowait()   # дропаем самый старый чанк
+                self._queue.get_nowait()
             except queue.Empty:
                 pass
             try:
@@ -96,12 +108,11 @@ class AudioEngine(QObject):
                 pass
 
     def _callback(self, indata, frames, time_info, status):
-        # минимум работы в audio-Callback
         if not self._running or self._paused:
             return
         self._put(bytes(indata))
 
-    def _worker(self, rec, q, model):  # model держим ссылкой, чтобы не собрал GC
+    def _worker(self, rec, q, model):
         while True:
             try:
                 data = q.get(timeout=0.05)
@@ -109,7 +120,7 @@ class AudioEngine(QObject):
                 if not self._running:
                     break
                 continue
-            if data is None:  # маркер "пауза" — сбрасываем текущую фразу
+            if data is None:
                 text = json.loads(rec.Result()).get("text", "").strip()
                 if text:
                     self.final.emit(text)
@@ -126,10 +137,9 @@ class AudioEngine(QObject):
                     self.final.emit(text)
             else:
                 p = json.loads(rec.PartialResult()).get("partial", "")
-                if p and p != self._last_partial:   # не дёргаем UI без изменений
+                if p and p != self._last_partial:
                     self._last_partial = p
                     self.partial.emit(p)
-        # хвост фразы при остановке больше не теряется
         text = json.loads(rec.FinalResult()).get("text", "").strip()
         if text:
             self.final.emit(text)
@@ -149,13 +159,8 @@ class AudioEngine(QObject):
         self._running = True
         try:
             self._stream = sd.RawInputStream(
-                samplerate=self.samplerate,
-                blocksize=1600,          # 100 мс вместо 500 мс —partial в 5 раз живее
-                device=device,
-                dtype="int16",
-                channels=1,
-                latency="low",
-                callback=self._callback,
+                samplerate=self.samplerate, blocksize=1600, device=device,
+                dtype="int16", channels=1, latency="low", callback=self._callback,
             )
             self._stream.start()
         except Exception as exc:
@@ -172,13 +177,12 @@ class AudioEngine(QObject):
     def pause(self):
         if self._running and not self._paused:
             self._paused = True
-            self._put(None)   # флашим недосказанную фразу
+            self._put(None)
 
     def resume(self):
         self._paused = False
 
     def stop(self):
-        # НЕ блокируем UI: воркер сам дочитает очередь и завершится
         if not self._running:
             return
         self._running = False
@@ -203,7 +207,6 @@ class AudioEngine(QObject):
 
 
 class MicMonitor(QObject):
-    """Живое прослушивание микрофона (как в Discord). Наушники обязательны!"""
     level = Signal(float)
     error = Signal(str)
 
@@ -218,7 +221,7 @@ class MicMonitor(QObject):
 
     def _callback(self, indata, outdata, frames, time_info, status):
         try:
-            data = bytes(indata)  # CFFI-буфер -> bytes, один раз
+            data = bytes(indata)
             outdata[:] = data
             now = time.monotonic()
             if now - self._last_emit >= 0.05:
@@ -227,7 +230,7 @@ class MicMonitor(QObject):
                 if s:
                     self.level.emit(max(abs(min(s)), abs(max(s))) / 32768.0)
         except Exception:
-            pass  # из audio-callback нельзя бросать исключения — CFFI покажет диалог
+            pass
 
     def start(self, device=None) -> bool:
         if self._stream:
@@ -270,7 +273,6 @@ class MicMonitor(QObject):
 
 
 class MicTest(QThread):
-    """Запись -> воспроизведение с сигналами фаз для секундомера в UI."""
     phase = Signal(str)
     done = Signal(bool, str)
 
@@ -325,7 +327,7 @@ class FileTranscriber(QThread):
                     return
                 fd, tmp = tempfile.mkstemp(suffix=".wav")
                 os.close(fd)
-                flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+                flags = 0x08000000 if os.name == "nt" else 0
                 proc = subprocess.run(
                     [ffmpeg, "-y", "-i", self.path, "-ac", "1", "-ar", "16000",
                      "-sample_fmt", "s16", tmp],

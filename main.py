@@ -9,12 +9,13 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QLabel, QPushButton, QStackedWidget,
                                QProgressBar, QPlainTextEdit, QProgressDialog,
-                               QFileDialog, QScrollArea, QFrame, QGraphicsOpacityEffect)
+                               QFileDialog, QScrollArea, QFrame, QGraphicsOpacityEffect,
+                               QMessageBox)
 
 import theme
 from config import load_config, save_config, resolve_path, DEFAULTS
 from audio_engine import (AudioEngine, MicMonitor, ModelLoader, FileTranscriber,
-                          get_cached_model)
+                          get_cached_model, set_model_cache_size)
 from text_output import TextOutput
 from hotkeys import HotkeyManager, normalize_combo, pretty
 from voice_commands import CommandProcessor, run_console
@@ -38,6 +39,7 @@ class MainWindow(QMainWindow):
 
         self.config = load_config()
         self._repair_config()
+        set_model_cache_size(self.config.get("model_cache_size", 2))
 
         self.output = TextOutput(self.config.get("output_mode", "typing"))
         self.engine = AudioEngine(parent=self)
@@ -45,8 +47,8 @@ class MainWindow(QMainWindow):
         self.tray = None
         self.rec_state = "idle"
         self._model_path = None
-        self._model_raw = self.config["model_path"]   # последняя УСПЕШНО загруженная
-        self._pending_model = None                    # (resolved_path, raw)
+        self._model_raw = self.config["model_path"]
+        self._pending_model = None
         self._loader = None
         self._progress = None
         self._transcriber = None
@@ -128,6 +130,7 @@ class MainWindow(QMainWindow):
         header.addWidget(title)
         header.addStretch(1)
         self.nav_button = QPushButton()
+        self.nav_button.setProperty("compact", True)
         self.nav_button.setFixedSize(40, 40)
         self.nav_button.setIcon(theme.icon("fa5s.cog", theme.ACCENT))
         self.nav_button.setIconSize(QSize(18, 18))
@@ -207,10 +210,12 @@ class MainWindow(QMainWindow):
         hrow.addWidget(lbl)
         hrow.addStretch(1)
         copy_btn = QPushButton("Копировать")
-        copy_btn.setFixedHeight(28)
+        copy_btn.setProperty("compact", True)
+        copy_btn.setFixedHeight(30)
         copy_btn.clicked.connect(self._copy_history)
         clear_btn = QPushButton("Очистить")
-        clear_btn.setFixedHeight(28)
+        clear_btn.setProperty("compact", True)
+        clear_btn.setFixedHeight(30)
         clear_btn.clicked.connect(lambda: self.history.clear())
         hrow.addWidget(copy_btn)
         hrow.addWidget(clear_btn)
@@ -234,6 +239,26 @@ class MainWindow(QMainWindow):
         self._pulse.setKeyValueAt(1.0, 1.0)
         self._pulse.valueChanged.connect(self._pulse_effect.setOpacity)
 
+    def _confirm_settings_leave(self) -> bool:
+        if self.stack.currentIndex() != 1 or not self.settings.is_dirty():
+            return True
+        box = QMessageBox(self)
+        box.setWindowTitle("Несохранённые настройки")
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setText("Настройки были изменены, но не применены.")
+        box.setInformativeText("Сохранить и применить изменения перед выходом?")
+        b_save = box.addButton("Сохранить и применить", QMessageBox.ButtonRole.AcceptRole)
+        b_disc = box.addButton("Не сохранять", QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton("Отмена", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is b_save:
+            return self.settings.try_apply()
+        if clicked is b_disc:
+            self.settings.reload_from_config()
+            return True
+        return False
+
     def _navigate(self):
         if self.stack.currentIndex() == 0:
             self.settings.reload_from_config()
@@ -241,6 +266,8 @@ class MainWindow(QMainWindow):
             self.nav_button.setIcon(theme.icon("fa5s.arrow-left", theme.ACCENT))
             self.nav_button.setToolTip("Назад")
         else:
+            if not self._confirm_settings_leave():
+                return
             self.settings.on_leave()
             self.stack.setCurrentIndex(0)
             self.nav_button.setIcon(theme.icon("fa5s.cog", theme.ACCENT))
@@ -292,7 +319,6 @@ class MainWindow(QMainWindow):
         self._close_progress()
         pending = self._pending_model
         if pending and pending[0] != path:
-            # пока грузились, пользователь запросил другую модель — грузим её
             self._begin_load(pending[0], modal=False)
             return
         was_running = self.engine.running
@@ -302,18 +328,19 @@ class MainWindow(QMainWindow):
         self._model_path = path
         raw = pending[1] if pending else self.config["model_path"]
         self._model_raw = raw
-        self.config["model_path"] = raw       # коммитим в конфиг только успешную модель
+        self.config["model_path"] = raw
         save_config(self.config)
         self.mic_button.setEnabled(True)
         if was_running:
             self.engine.start(self.config.get("device_index"))
         if self.rec_state == "idle":
             self.last_phrase.setText("Готов к работе")
+        self.settings.refresh_cache_status()
         self.banner("Модель загружена")
 
     def _model_failed(self, err):
         self._close_progress()
-        self.config["model_path"] = self._model_raw   # откат к последней рабочей
+        self.config["model_path"] = self._model_raw
         save_config(self.config)
         self.settings.reload_from_config()
         self.banner(f"Модель не загружена: {err}", "error")
@@ -349,6 +376,16 @@ class MainWindow(QMainWindow):
             self.output.send_raw(cmd["value"])
         elif action == "newline":
             self.output.send_raw("\n")
+        elif action == "erase":
+            try:
+                n = int(cmd["value"])
+            except (TypeError, ValueError):
+                n = 1
+            erased = self.output.erase_words(n)
+            if erased == -1:
+                self.banner("Стирание недоступно в режиме «Буфер обмена»", "error")
+            elif erased == 0:
+                self.banner("Нечего стирать: буфер вывода пуст")
         elif action == "pause":
             if self.rec_state == "listening":
                 self._toggle_pause()
@@ -379,7 +416,7 @@ class MainWindow(QMainWindow):
     def _pause_hotkey(self):
         if self.config.get("record_mode") == "hold":
             if self.rec_state != "idle":
-                self._stop_listening()          # hold: клавиша паузы = полный стоп
+                self._stop_listening()
         else:
             if self.rec_state != "idle":
                 self._toggle_pause()
@@ -392,7 +429,7 @@ class MainWindow(QMainWindow):
 
     def _hold_released(self):
         if self.rec_state == "listening":
-            self.engine.pause()                 # флашит недосказанную фразу
+            self.engine.pause()
             self.rec_state = "paused"
             self._update_state_ui()
 
@@ -528,6 +565,7 @@ class MainWindow(QMainWindow):
         self.config.update(new)
         save_config(self.config)
         self.output.set_mode(new["output_mode"])
+        set_model_cache_size(new.get("model_cache_size", 2))
 
         if any(new[k] != old[k] for k in ("hotkey", "hotkey_pause", "record_mode")):
             try:
@@ -562,6 +600,7 @@ class MainWindow(QMainWindow):
             self._load_model(new_path, new["model_path"], modal=True)
         else:
             self.banner("Настройки применены")
+        self.settings.refresh_cache_status()
         self._update_state_ui()
 
     def suspend_hotkey(self):
@@ -580,6 +619,9 @@ class MainWindow(QMainWindow):
         self.activateWindow()
 
     def closeEvent(self, event):
+        if not self._confirm_settings_leave():
+            event.ignore()
+            return
         if self._force_quit or not self.config.get("minimize_to_tray", True):
             event.accept()
             self.quit_app()
@@ -595,8 +637,11 @@ class MainWindow(QMainWindow):
     def quit_app(self):
         self._force_quit = True
         self._shutdown()
-        if self._loader is None or not self._loader.isRunning():
-            QApplication.instance().quit()
+        if self._loader is not None and self._loader.isRunning():
+            # загрузчик только читает файлы с диска — прерывать безопасно.
+            # Ждать C-загрузку нельзя (не прерывается), поэтому выходим сразу.
+            os._exit(0)
+        QApplication.instance().quit()
 
     def _shutdown(self):
         if self._shutdown_done:
@@ -611,9 +656,6 @@ class MainWindow(QMainWindow):
         if self._transcriber is not None and self._transcriber.isRunning():
             self._transcriber.cancel()
             self._transcriber.wait(3000)
-        if self._loader is not None and self._loader.isRunning():
-            self.hide()
-            self._loader.finished.connect(QApplication.instance().quit)
 
 
 def main():
