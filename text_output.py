@@ -96,6 +96,35 @@ if IS_WINDOWS:
             inputs.append(_key(vk=VK_BACK, flags=KEYEVENTF_KEYUP))
         for i in range(0, len(inputs), 100):
             _send(inputs[i:i + 100])
+
+    _VK_NAMES = {"enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B,
+                 "escape": 0x1B, "space": 0x20, "backspace": 0x08, "delete": 0x2E,
+                 "insert": 0x2D, "home": 0x24, "end": 0x23, "page_up": 0x21,
+                 "page_down": 0x22, "up": 0x26, "down": 0x28, "left": 0x25,
+                 "right": 0x27, "print_screen": 0x2C, "pause": 0x13,
+                 "caps_lock": 0x14, "ctrl": 0x11, "alt": 0x12, "shift": 0x10,
+                 "cmd": 0x5B}
+
+    def _vk_for(token):
+        t = token.strip("<>")
+        if len(t) == 1:
+            if t.isalpha():
+                return ord(t.upper())
+            if t.isdigit():
+                return ord(t)
+            return {"+": 0xBB, "-": 0xBD, ".": 0xBE, ",": 0xBC}.get(t)
+        if t.startswith("f") and t[1:].isdigit():
+            return 0x6F + int(t[1:])
+        return _VK_NAMES.get(t)
+
+    def press_combo(combo):
+        vks = [_vk_for(t) for t in combo.split("+")]
+        if any(v is None for v in vks):
+            raise ValueError(f"Unknown key in combo: {combo}")
+        inputs = ([_key(vk=v) for v in vks]
+                  + [_key(vk=v, flags=KEYEVENTF_KEYUP) for v in reversed(vks)])
+        _send(inputs)
+
 else:
     from pynput import keyboard as _kb
     _controller = _kb.Controller()
@@ -127,6 +156,19 @@ else:
         try:
             for _ in range(count):
                 _controller.tap(_kb.Key.backspace)
+        finally:
+            _mark_end()
+
+    def press_combo(combo):
+        keys = []
+        for t in combo.split("+"):
+            t = t.strip("<>")
+            k = getattr(_kb.Key, t, None)
+            keys.append(k if k is not None else t)
+        _mark_start()
+        try:
+            with _controller.pressed(*keys[:-1]):
+                _controller.tap(keys[-1])
         finally:
             _mark_end()
 

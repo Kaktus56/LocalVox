@@ -15,6 +15,7 @@ BASE_DIR = _base_dir()
 CONFIG_PATH = BASE_DIR / "config.json"
 
 DEFAULTS = {
+    "language": "ru",
     "model_path": "models/vosk-model-small-ru-0.22",
     "device_index": None,
     "output_mode": "typing",
@@ -23,8 +24,16 @@ DEFAULTS = {
     "hotkey_pause": "<ctrl>+<alt>+p",
     "commands_enabled": False,
     "allow_console": False,
+    "allow_launch": True,
     "voice_commands": [],
     "model_cache_size": 2,
+    "replacements_path": "",
+    "numbers_enabled": False,
+    "math_enabled": False,
+    "punct_enabled": False,
+    "punct_model_path": "models/punct/sbert_punc_case_ru",
+    "punct_backend": "auto",
+    "stats_enabled": False,
     "sound_enabled": False,
     "autostart": False,
     "partial_updates": True,
@@ -60,12 +69,13 @@ def load_config() -> dict:
         cfg["model_cache_size"] = max(1, min(4, int(cfg.get("model_cache_size", 2))))
     except (TypeError, ValueError):
         cfg["model_cache_size"] = 2
+    if cfg.get("punct_backend") not in ("auto", "sbert", "hf"):
+        cfg["punct_backend"] = "auto"
     save_config(cfg)
     return cfg
 
 
 def save_config(cfg: dict):
-    # атомарная запись: пережить os._exit во время загрузки модели
     fd, tmp = tempfile.mkstemp(dir=str(BASE_DIR), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:

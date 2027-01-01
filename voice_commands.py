@@ -1,13 +1,13 @@
+import datetime
+import logging
+import os
 import subprocess
 
-ACTIONS = [
-    ("insert", "Написать текст"),
-    ("newline", "Перенос строки (Enter)"),
-    ("erase", "Стереть N слов"),
-    ("pause", "Пауза записи"),
-    ("stop", "Остановить запись"),
-    ("console", "Команда консоли (опасно)"),
-]
+import pyperclip
+
+log = logging.getLogger("voiceinput")
+
+ACTIONS = ["insert", "newline", "erase", "hotkey", "launch", "pause", "stop", "console"]
 
 
 class CommandProcessor:
@@ -16,11 +16,8 @@ class CommandProcessor:
         for c in commands or []:
             words = " ".join(str(c.get("phrase", "")).lower().split()).split()
             if words and c.get("action"):
-                self.commands.append({
-                    "words": words,
-                    "action": c["action"],
-                    "value": str(c.get("value", "")),
-                })
+                self.commands.append({"words": words, "action": c["action"],
+                                      "value": str(c.get("value", ""))})
         self.commands.sort(key=lambda c: -len(c["words"]))
 
     def process(self, text):
@@ -48,7 +45,32 @@ class CommandProcessor:
         return out
 
 
+def expand_template(value: str) -> str:
+    now = datetime.datetime.now()
+    value = (value.replace("{date}", now.strftime("%d.%m.%Y"))
+                  .replace("{time}", now.strftime("%H:%M"))
+                  .replace("{datetime}", now.strftime("%d.%m.%Y %H:%M")))
+    if "{clipboard}" in value:
+        try:
+            value = value.replace("{clipboard}", pyperclip.paste())
+        except Exception:
+            value = value.replace("{clipboard}", "")
+    return value.replace("{enter}", "\n")
+
+
 def run_console(value):
     value = value.strip()
     if value:
+        log.info("Voice console command: %s", value)
+        subprocess.Popen(value, shell=True)
+
+
+def run_launch(value):
+    value = value.strip()
+    if not value:
+        return
+    log.info("Voice launch: %s", value)
+    if os.path.isfile(value):
+        subprocess.Popen([value], cwd=os.path.dirname(value) or None)
+    else:
         subprocess.Popen(value, shell=True)

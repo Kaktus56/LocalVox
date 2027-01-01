@@ -9,6 +9,7 @@ import time
 import wave
 from array import array
 from collections import OrderedDict
+from i18n import tr
 
 import sounddevice as sd
 from vosk import Model, KaldiRecognizer, SetLogLevel
@@ -149,7 +150,7 @@ class AudioEngine(QObject):
         if self._running:
             return True
         if self.model is None:
-            self.error.emit("Модель не загружена")
+            self.error.emit(tr("err.model_not_loaded"))
             return False
         self._rec = KaldiRecognizer(self.model, self.samplerate)
         self._rec.SetWords(False)
@@ -166,7 +167,7 @@ class AudioEngine(QObject):
         except Exception as exc:
             self._running = False
             self._stream = None
-            self.error.emit(f"Не удалось открыть микрофон: {exc}")
+            self.error.emit(tr("err.mic_open", err=exc))
             return False
         self._thread = threading.Thread(
             target=self._worker, args=(self._rec, self._queue, self.model), daemon=True

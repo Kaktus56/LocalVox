@@ -1,6 +1,7 @@
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QSystemTrayIcon, QMenu
+from i18n import tr
 
 
 class TrayIcon(QObject):
@@ -13,15 +14,14 @@ class TrayIcon(QObject):
         self._tray = QSystemTrayIcon(icon, self)
         self._tray.setToolTip("Voice Input")
         self._menu = QMenu()
-        a_show = QAction("Показать", self._menu)
-        a_show.triggered.connect(self.show_requested)
-        a_toggle = QAction("Старт / стоп записи", self._menu)
-        a_toggle.triggered.connect(self.toggle_requested)
-        a_quit = QAction("Выход", self._menu)
-        a_quit.triggered.connect(self.quit_requested)
-        self._menu.addAction(a_show)
-        self._menu.addAction(a_toggle)
+        for text, sig in [(tr("tray.show"), self.show_requested),
+                          (tr("tray.toggle"), self.toggle_requested)]:
+            a = QAction(text, self._menu)
+            a.triggered.connect(sig)
+            self._menu.addAction(a)
         self._menu.addSeparator()
+        a_quit = QAction(tr("tray.quit"), self._menu)
+        a_quit.triggered.connect(self.quit_requested)
         self._menu.addAction(a_quit)
         self._tray.setContextMenu(self._menu)
         self._tray.activated.connect(self._activated)
