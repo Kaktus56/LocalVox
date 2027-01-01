@@ -358,6 +358,23 @@ class SettingsPage(QWidget):
         v = QVBoxLayout(page)
         v.setSpacing(10)
 
+        # 1. Список команд — основа для всех режимов, идёт первым
+        g = QGroupBox(tr("cmd.group_list"))
+        gv = QVBoxLayout(g)
+        hint_top = QLabel(tr("cmd.hint"))
+        hint_top.setWordWrap(True)
+        hint_top.setProperty("muted", True)
+        gv.addWidget(hint_top)
+        self._rows_layout = QVBoxLayout()
+        self._rows_layout.setSpacing(6)
+        gv.addLayout(self._rows_layout)
+        add = QPushButton(theme.icon("fa5s.plus", theme.ACCENT),
+                          " " + tr("btn.add_command"))
+        add.clicked.connect(lambda: self._add_cmd_row())
+        gv.addWidget(add)
+        v.addWidget(g)
+
+        # 2. Команды внутри обычной диктовки — просто свитч + подсказка, без рамки
         self.commands_cb = QCheckBox(tr("cmd.enable"))
         v.addWidget(self.commands_cb)
         inline_hint = QLabel(tr("cmd.inline_hint"))
@@ -365,6 +382,7 @@ class SettingsPage(QWidget):
         inline_hint.setProperty("muted", True)
         v.addWidget(inline_hint)
 
+        # 3. Режим «только команды» — отдельная клавиша
         g = QGroupBox(tr("cmd.group_mode"))
         gv = QVBoxLayout(g)
         self.cmdmode_cb = QCheckBox(tr("cmdmode.enable"))
@@ -381,22 +399,8 @@ class SettingsPage(QWidget):
         gv.addWidget(self._cmdmode_details)
         self.cmdmode_cb.toggled.connect(self._cmdmode_details.setVisible)
         v.addWidget(g)
-        v.addStretch(1)
 
-        g = QGroupBox(tr("cmd.group_list"))
-        gv = QVBoxLayout(g)
-        self._rows_layout = QVBoxLayout()
-        self._rows_layout.setSpacing(6)
-        gv.addLayout(self._rows_layout)
-        add = QPushButton(theme.icon("fa5s.plus", theme.ACCENT), " " + tr("btn.add_command"))
-        add.clicked.connect(lambda: self._add_cmd_row())
-        gv.addWidget(add)
-        hint = QLabel(tr("cmd.hint"))
-        hint.setWordWrap(True)
-        hint.setProperty("muted", True)
-        gv.addWidget(hint)
-        v.addWidget(g)
-
+        # 4. Разрешения — в самом низу, с предупреждением
         g = QGroupBox(tr("cmd.group_perms"))
         gv = QVBoxLayout(g)
         self.console_cb = QCheckBox(tr("cmd.console"))
@@ -409,7 +413,7 @@ class SettingsPage(QWidget):
         gv.addWidget(warn)
         v.addWidget(g)
 
-
+        v.addStretch(1)
         return page
 
     def _page_system(self):

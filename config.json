@@ -11,18 +11,7 @@
   "cmdmode_enabled": false,
   "allow_console": false,
   "allow_launch": false,
-  "voice_commands": [
-    {
-      "phrase": "запусти блокнот",
-      "action": "launch",
-      "value": "C:/Windows/system32/notepad.exe"
-    },
-    {
-      "phrase": "запусти пэйнт",
-      "action": "launch",
-      "value": "C:/Windows/system32/mspaint.exe"
-    }
-  ],
+  "voice_commands": [],
   "model_cache_size": 2,
   "replacements_path": "",
   "numbers_enabled": true,
@@ -30,7 +19,7 @@
   "punct_enabled": true,
   "punct_model_path": "models/punct/sbert_punc_case_ru",
   "punct_backend": "sbert",
-  "wake_enabled": true,
+  "wake_enabled": false,
   "wake_phrase": "кактус",
   "sleep_timeout": 5,
   "hud_enabled": false,
@@ -41,7 +30,7 @@
   "timestamps_enabled": false,
   "srt_enabled": false,
   "wav_record": false,
-  "stats_enabled": true,
+  "stats_enabled": false,
   "sound_enabled": true,
   "autostart": false,
   "partial_updates": true,
