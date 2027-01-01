@@ -6,7 +6,7 @@ IS_WINDOWS = os.name == "nt"
 if IS_WINDOWS:
     import winreg
 
-APP_NAME = "VoiceInput"
+APP_NAME = "LocalVox"
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 

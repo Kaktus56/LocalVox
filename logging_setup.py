@@ -15,14 +15,14 @@ def setup():
     root.addHandler(h)
 
     def exc(tp, val, tb):
-        logging.getLogger("voiceinput").error("Uncaught", exc_info=(tp, val, tb))
+        logging.getLogger("localvox").error("Uncaught", exc_info=(tp, val, tb))
         sys.__excepthook__(tp, val, tb)
 
     def texc(args):
-        logging.getLogger("voiceinput").error(
+        logging.getLogger("localvox").error(
             "Thread %s", getattr(args.thread, "name", "?"),
             exc_info=(args.exc_type, args.exc_value, args.exc_traceback))
 
     sys.excepthook = exc
     threading.excepthook = texc
-    return logging.getLogger("voiceinput")
+    return logging.getLogger("localvox")

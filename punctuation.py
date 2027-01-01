@@ -5,7 +5,7 @@ import os
 
 from PySide6.QtCore import QThread, Signal
 
-log = logging.getLogger("voiceinput")
+log = logging.getLogger("localvox")
 
 
 def is_punct_dir(path):

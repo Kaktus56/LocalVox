@@ -18,7 +18,7 @@ def load_language(code):
     _lang = code
     _fallback = _read("ru")
     _strings = _read(code)
-    logging.getLogger("voiceinput").info("Language: %s (%d keys)", code, len(_strings))
+    logging.getLogger("localvox").info("Language: %s (%d keys)", code, len(_strings))
 
 
 def current():

@@ -1,6 +1,6 @@
 {
   "_name": "Русский",
-  "app.title": "Voice Input",
+  "app.title": "LocalVox",
   "btn.settings": "Настройки", "btn.back": "Назад",
   "btn.apply": "Применить настройки", "btn.apply_dirty": "Применить настройки • есть изменения",
   "btn.browse": "Обзор…", "btn.record_key": "Записать", "btn.reset": "Сброс",

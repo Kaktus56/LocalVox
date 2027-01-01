@@ -4,6 +4,8 @@ __pycache__/
 *$py.class
 
 models/*
+output/*
+logs/*
 !models/README.md
 
 # C extensions

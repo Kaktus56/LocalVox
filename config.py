@@ -169,7 +169,7 @@ def export_settings(cfg: dict, path: str):
         data.pop(k, None)
     for k in _PATH_KEYS:
         data[k] = _portable_path(str(data.get(k, "")))
-    payload = {"app": "voice-input", "version": 1, "settings": data}
+    payload = {"app": "localvox", "version": 1, "settings": data}
     Path(path).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
                           encoding="utf-8")
 

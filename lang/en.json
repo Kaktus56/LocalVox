@@ -1,6 +1,6 @@
 {
   "_name": "English",
-  "app.title": "Voice Input",
+  "app.title": "LocalVox",
   "btn.settings": "Settings", "btn.back": "Back",
   "btn.apply": "Apply settings", "btn.apply_dirty": "Apply settings • unsaved changes",
   "btn.browse": "Browse…", "btn.record_key": "Record", "btn.reset": "Reset",

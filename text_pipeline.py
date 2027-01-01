@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 from voice_commands import CommandProcessor
 
-log = logging.getLogger("voiceinput")
+log = logging.getLogger("localvox")
 
 
 class Replacements:

@@ -37,8 +37,8 @@ from settings_page import SettingsPage
 if os.name == "nt":
     import winsound
 
-SERVER_NAME = "voice-input-single-instance"
-log = logging.getLogger("voiceinput")
+SERVER_NAME = "localvox-single-instance"
+log = logging.getLogger("localvox")
 
 
 class MainWindow(QMainWindow):
@@ -1165,14 +1165,14 @@ class MainWindow(QMainWindow):
 
 def main():
     log = logging_setup.setup()
-    log.info("=== Voice Input starting ===")
+    log.info("=== LocalVox starting ===")
     if os.name == "nt":
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("VoiceInput.App")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("LocalVox.App")
         except Exception:
             pass
     app = QApplication(sys.argv)
-    app.setApplicationName("Voice Input")
+    app.setApplicationName("LocalVox")
     app.setQuitOnLastWindowClosed(False)
     app.setStyleSheet(theme.QSS)
 

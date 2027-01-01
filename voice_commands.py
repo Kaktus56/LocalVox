@@ -5,7 +5,7 @@ import subprocess
 
 import pyperclip
 
-log = logging.getLogger("voiceinput")
+log = logging.getLogger("localvox")
 
 ACTIONS = ["insert", "newline", "erase", "hotkey", "launch", "pause", "stop", "console"]
 

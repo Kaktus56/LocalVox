@@ -13,7 +13,7 @@ class TrayIcon(QObject):
     def __init__(self, icon, parent=None):
         super().__init__(parent)
         self._tray = QSystemTrayIcon(icon, self)
-        self._tray.setToolTip("Voice Input")
+        self._tray.setToolTip("LocalVox")
         self._menu = QMenu()
         for text, sig in [(tr("tray.show"), self.show_requested),
                           (tr("tray.toggle"), self.toggle_requested),
