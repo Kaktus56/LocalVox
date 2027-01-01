@@ -1,0 +1,21 @@
+{
+  "model_path": "models/vosk-model-ru-0.42",
+  "device_index": 1,
+  "output_mode": "typing",
+  "record_mode": "hold",
+  "hotkey": "<ctrl>+<alt>+h",
+  "hotkey_pause": "<ctrl>+<alt>+p",
+  "commands_enabled": true,
+  "allow_console": false,
+  "voice_commands": [
+    {
+      "action": "insert",
+      "phrase": "заголовок",
+      "value": ".##"
+    }
+  ],
+  "sound_enabled": true,
+  "autostart": false,
+  "partial_updates": false,
+  "minimize_to_tray": true
+}

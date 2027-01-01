@@ -1,0 +1,1 @@
+this is place for vosk models from https://alphacephei.com/vosk/models OR https://huggingface.co/datasets/nadaraun/vosk-models
