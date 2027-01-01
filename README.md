@@ -27,5 +27,3 @@ pip install -r requirements-punct.txt
 python main.py
 ```
 Модели и куда их класть — models/README.md.
-
-Переводы — lang/README.md.
