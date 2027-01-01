@@ -9,7 +9,8 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGroupBox, QLa
                                QStackedWidget, QScrollArea, QButtonGroup, QApplication)
 
 import theme
-from config import resolve_path, DEFAULTS, CONFIG_PATH, BASE_DIR
+from config import (resolve_path, DEFAULTS, CONFIG_PATH, BASE_DIR,
+                    export_settings, import_settings_file)
 from i18n import tr, available
 from audio_engine import AudioEngine, MicTest, is_model_dir, cached_models
 from punctuation import is_punct_dir
@@ -441,6 +442,17 @@ class SettingsPage(QWidget):
         gv.addWidget(logs_btn)
         v.addWidget(g)
         v.addStretch(1)
+
+        row = QHBoxLayout()
+        exp = QPushButton(theme.icon("fa5s.file-export", theme.ACCENT),
+                          " " + tr("btn.export"))
+        exp.clicked.connect(self._export_settings)
+        imp = QPushButton(theme.icon("fa5s.file-import", theme.ACCENT),
+                          " " + tr("btn.import"))
+        imp.clicked.connect(self._import_settings)
+        row.addWidget(exp)
+        row.addWidget(imp)
+        gv.addLayout(row)
         return page
 
     def _open_logs(self):
@@ -779,6 +791,9 @@ class SettingsPage(QWidget):
         keys = [k for k in (s["hotkey"], s["hotkey_pause"], s["hotkey_commands"]) if k]
         if len(set(keys)) != len(keys):
             return tr("err.keys_same")
+        for key in ("hotkey", "hotkey_pause", "hotkey_commands"):
+            if s[key] and not normalize_combo(s[key]):
+                return tr("err.hotkey_generic", combo=s[key])
         if s["wake_enabled"] and not s["wake_phrase"]:
             return tr("err.wake_phrase")
         if s["cmdmode_enabled"] and not s["voice_commands"]:
@@ -818,8 +833,7 @@ class SettingsPage(QWidget):
                 self.output_desc.setText(tr("out.desc_" + mode))
                 return
 
-    def reload_from_config(self):
-        cfg = self.app.config
+    def _fill(self, cfg):
         self.pages.setCurrentIndex(0)
         self._nav_buttons[0].setChecked(True)
         i = self.lang_combo.findData(cfg.get("language", "ru"))
@@ -872,7 +886,37 @@ class SettingsPage(QWidget):
         self.partial_cb.setChecked(bool(cfg.get("partial_updates", True)))
         self.tray_cb.setChecked(bool(cfg.get("minimize_to_tray", True)))
         self.sync_monitor()
+
+    def reload_from_config(self):
+        self._fill(self.app.config)
         self.mark_saved()
+
+    def _export_settings(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("btn.export"), "voice-input-settings.json", "JSON (*.json)")
+        if not path:
+            return
+        try:
+            export_settings(self.app.config, path)
+            self.app.banner(tr("banner.exported", path=path))
+        except Exception as exc:
+            self.app.banner(tr("banner.export_fail", err=exc), "error")
+
+    def _import_settings(self):
+        path, _ = QFileDialog.getOpenFileName(self, tr("btn.import"), "",
+                                              "JSON (*.json)")
+        if not path:
+            return
+        try:
+            cfg = import_settings_file(path)
+        except Exception as exc:
+            self.app.banner(tr("banner.import_fail", err=exc), "error")
+            return
+        # машинно-зависимое оставляем локальным
+        for k in ("device_index", "hud_pos", "autostart"):
+            cfg[k] = self.app.config.get(k)
+        self._fill(cfg)
+        self.app.banner(tr("banner.imported"))
 
     def on_leave(self):
         if self.capture.is_active():

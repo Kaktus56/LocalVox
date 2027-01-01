@@ -402,6 +402,7 @@ class MainWindow(QMainWindow):
         self._loader = ModelLoader(path, parent=self)
         self._loader.loaded.connect(self._model_loaded)
         self._loader.failed.connect(self._model_failed)
+        self._loader.finished.connect(self._on_loader_finished)
         self.mic_button.setEnabled(False)
         if modal:
             self._progress = QProgressDialog(tr("home.loading"), "", 0, 0, self)
@@ -419,6 +420,13 @@ class MainWindow(QMainWindow):
             self._progress.close()
             self._progress.deleteLater()
             self._progress = None
+
+    def _on_loader_finished(self):
+        obj = self.sender()
+        if obj is self._loader:
+            self._loader = None
+        if obj is not None:
+            obj.deleteLater()
 
     def _model_loaded(self, model, path):
         self._close_progress()
@@ -497,6 +505,7 @@ class MainWindow(QMainWindow):
                                          parent=self)
         self._punct_loader.loaded.connect(self._punct_loaded)
         self._punct_loader.failed.connect(self._punct_failed)
+        self._punct_loader.finished.connect(self._on_punct_finished)
         self._punct_loader.start()
 
     def _punct_loaded(self, obj):
@@ -510,6 +519,13 @@ class MainWindow(QMainWindow):
         self.settings.set_punct_status("fail", err)
         self.banner(tr("banner.punct_fail", err=err), "error")
         self._apply_pipeline()
+
+    def _on_punct_finished(self):
+        obj = self.sender()
+        if obj is self._punct_loader:
+            self._punct_loader = None
+        if obj is not None:
+            obj.deleteLater()
 
     # ---------- распознавание ----------
     def _on_partial(self, text):
@@ -949,6 +965,7 @@ class MainWindow(QMainWindow):
         self._transcriber.failed.connect(lambda m: self.banner(m, "error"))
         self._transcriber.progress.connect(self._on_file_progress)
         self._transcriber.finished.connect(self._file_done)
+        self._transcriber.finished.connect(self._on_transcriber_finished)
         self._file_progress = QProgressDialog(tr("file.progress"), tr("btn.cancel"),
                                               0, 100, self)
         self._file_progress.setWindowTitle(tr("app.title"))
@@ -957,6 +974,13 @@ class MainWindow(QMainWindow):
         self._file_progress.canceled.connect(self._transcriber.cancel)
         self._file_progress.show()
         self._transcriber.start()
+
+    def _on_transcriber_finished(self):
+        obj = self.sender()
+        if obj is self._transcriber:
+            self._transcriber = None
+        if obj is not None:
+            obj.deleteLater()
 
     def _on_file_progress(self, v):
         if self._file_progress is not None:

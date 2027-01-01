@@ -54,6 +54,67 @@ class Replacements:
         return cls(pairs)
 
 
+# ---------- общий грамматический разбор числительных ----------
+
+def _parse_run_generic(words, simple, scales, connector=None, hundred_word=None):
+    """Одно число = сотни→десятки→единицы (по убыванию), масштабы умножают группу.
+    hundred_word (англ. 'hundred') — множитель единиц: 'one hundred' = 1*100.
+    Перечисления разделяются. Возвращает список строк (числа и служебные слова)."""
+    out = []
+    total = 0
+    group = 0
+    state = 0            # 0=начало, 1=сотни, 2=десятки, 3=единицы
+    last_scale = None
+
+    def flush():
+        nonlocal total, group, state, last_scale
+        if state != 0 or total or group:
+            out.append(str(total + group))
+        total = group = 0
+        state = 0
+        last_scale = None
+
+    for idx, w in enumerate(words):
+        if connector and w == connector:
+            nxt = words[idx + 1] if idx + 1 < len(words) else None
+            ok = (state == 1 or (total and not group)) \
+                and nxt in simple and simple[nxt] < 100
+            if ok:
+                continue
+            flush()
+            out.append(w)
+            continue
+        if hundred_word and w == hundred_word:
+            if state in (1, 2) or group >= 100:
+                flush()                      # "twenty hundred" — не составное число
+            group = (group or 1) * 100
+            state = 1
+            continue
+        if w in scales:
+            scale = scales[w]
+            g = group or 1
+            if last_scale is not None and scale >= last_scale:
+                flush()
+            total += g * scale
+            group = 0
+            state = 0
+            last_scale = scale
+            continue
+        v = simple[w]
+        kind = 1 if v >= 100 else 2 if v >= 20 else 3
+        ok = (state == 0
+              or (state == 1 and kind in (2, 3))
+              or (state == 2 and 1 <= v <= 9))
+        if not ok:
+            flush()
+        group += v
+        state = kind
+    flush()
+    return out
+
+
+# ---------- русский ----------
+
 _UNITS = {"ноль": 0, "один": 1, "одна": 1, "одно": 1, "два": 2, "две": 2, "три": 3,
           "четыре": 4, "пять": 5, "шесть": 6, "семь": 7, "восемь": 8, "девять": 9}
 _TEENS = {"десять": 10, "одиннадцать": 11, "двенадцать": 12, "тринадцать": 13,
@@ -90,48 +151,10 @@ _ORD.update({"третье": 3, "третьего": 3, "третий": 3,
 
 
 def _parse_number_run(words):
-    """Грамматический разбор: одно число = сотни→десятки→единицы (по убыванию),
-    масштабы (тысяча/миллион) умножают группу. Перечисления разделяются."""
-    nums = []
-    total = 0
-    group = 0
-    state = 0            # 0=начало, 1=сотни, 2=десятки, 3=число завершено
-    last_scale = None
-
-    def flush():
-        nonlocal total, group, state, last_scale
-        if state != 0 or total or group:
-            nums.append(total + group)
-        total = group = 0
-        state = 0
-        last_scale = None
-
-    for w in words:
-        if w in _SCALES:
-            scale = _SCALES[w]
-            g = group or 1
-            if last_scale is not None and scale >= last_scale:
-                flush()                      # «два миллиона три миллиона» — два числа
-            total += g * scale
-            group = 0
-            state = 0
-            last_scale = scale
-            continue
-        v = _SIMPLE[w]
-        kind = 1 if v >= 100 else 2 if v >= 20 else 3
-        ok = (state == 0
-              or (state == 1 and kind in (2, 3))
-              or (state == 2 and 1 <= v <= 9))
-        if not ok:
-            flush()                          # «один два» — перечисление, не сумма
-        group += v
-        state = kind
-    flush()
-    return nums
+    return [int(x) for x in _parse_run_generic(words, _SIMPLE, _SCALES)]
 
 
 def _match_day(low, i):
-    """Порядковый день, в т.ч. составной: «двадцать пятое» → 25."""
     w = low[i]
     d = _ORD.get(w)
     if d is not None and d <= 31:
@@ -145,7 +168,7 @@ def _match_day(low, i):
     return None, 0
 
 
-def numbers_and_dates(text):
+def numbers_and_dates_ru(text):
     words = text.split()
     low = [w.lower() for w in words]
     out, i, n = [], 0, len(words)
@@ -176,11 +199,130 @@ def numbers_and_dates(text):
         i += 1
     return " ".join(out)
 
+
+# ---------- английский ----------
+
+_EN_SIMPLE = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5,
+              "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10,
+              "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+              "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18,
+              "nineteen": 19, "twenty": 20, "thirty": 30, "forty": 40,
+              "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80,
+              "ninety": 90}
+_EN_SCALES = {"thousand": 1000, "million": 10 ** 6, "billion": 10 ** 9}
+EN_NUM_WORDS = set(_EN_SIMPLE) | set(_EN_SCALES) | {"hundred"}
+
+_EN_MONTHS = {"january": 1, "february": 2, "march": 3, "april": 4, "may": 5,
+              "june": 6, "july": 7, "august": 8, "september": 9, "october": 10,
+              "november": 11, "december": 12}
+_EN_ORD = {"first": 1, "second": 2, "third": 3, "fourth": 4, "fifth": 5,
+           "sixth": 6, "seventh": 7, "eighth": 8, "ninth": 9, "tenth": 10,
+           "eleventh": 11, "twelfth": 12, "thirteenth": 13, "fourteenth": 14,
+           "fifteenth": 15, "sixteenth": 16, "seventeenth": 17,
+           "eighteenth": 18, "nineteenth": 19, "twentieth": 20, "thirtieth": 30}
+_EN_ORD_UNITS = ["first", "second", "third", "fourth", "fifth", "sixth",
+                 "seventh", "eighth", "ninth"]
+for _i, _u in enumerate(_EN_ORD_UNITS, 1):
+    _EN_ORD[f"twenty-{_u}"] = 20 + _i
+    if _i <= 1:
+        _EN_ORD[f"thirty-{_u}"] = 30 + _i
+
+
+def _en_match_day(low, i):
+    d = _EN_ORD.get(low[i])
+    if d is not None and d <= 31:
+        return d, 1
+    if low[i] in ("twenty", "thirty") and i + 1 < len(low):
+        d = _EN_ORD.get(low[i + 1])
+        if d is not None and d < 10:
+            day = (20 if low[i] == "twenty" else 30) + d
+            if day <= 31:
+                return day, 2
+    return None, 0
+
+
+def _en_run_end(low, k):
+    n = len(low)
+    while k < n and (low[k] in EN_NUM_WORDS
+                     or (low[k] == "and" and k + 1 < n
+                         and low[k - 1] in EN_NUM_WORDS
+                         and low[k + 1] in EN_NUM_WORDS)):
+        k += 1
+    return k
+
+
+def _en_year(low, j, k):
+    """Год после даты: 'two thousand twenty five' или 'nineteen eighty four'."""
+    if k <= j:
+        return None, j
+    parts = _parse_run_generic(low[j:k], _EN_SIMPLE, _EN_SCALES, connector="and", hundred_word="hundred")
+    if not all(p.isdigit() for p in parts):
+        return None, j
+    nums = [int(p) for p in parts]
+    if len(nums) == 1 and 1000 <= nums[0] <= 2999:
+        return nums[0], k
+    if len(nums) == 2 and all(10 <= v <= 99 for v in nums):
+        return nums[0] * 100 + nums[1], k
+    return None, j
+
+
+def numbers_and_dates_en(text):
+    words = text.split()
+    low = [w.lower() for w in words]
+    out, i, n = [], 0, len(words)
+    while i < n:
+        # "the fifth of march" / "fifth of march"
+        j = i + 1 if low[i] == "the" and i + 1 < n else i
+        day, used = _en_match_day(low, j)
+        if day and j + used + 1 < n and low[j + used] == "of" \
+                and low[j + used + 1] in _EN_MONTHS:
+            m = _EN_MONTHS[low[j + used + 1]]
+            k = _en_run_end(low, j + used + 2)
+            year, k2 = _en_year(low, j + used + 2, k)
+            out.append(f"{day:02d}.{m:02d}" + (f".{year}" if year else ""))
+            i = k2 if year else j + used + 2
+            continue
+        # "march fifth" / "march the fifth"
+        if low[i] in _EN_MONTHS:
+            j2 = i + 1
+            if j2 < n and low[j2] == "the":
+                j2 += 1
+            if j2 < n:
+                day, used = _en_match_day(low, j2)
+                if day:
+                    m = _EN_MONTHS[low[i]]
+                    k = _en_run_end(low, j2 + used)
+                    year, k2 = _en_year(low, j2 + used, k)
+                    out.append(f"{day:02d}.{m:02d}" + (f".{year}" if year else ""))
+                    i = k2 if year else j2 + used
+                    continue
+        if low[i] in EN_NUM_WORDS:
+            k = _en_run_end(low, i + 1)
+            out.extend(_parse_run_generic(low[i:k], _EN_SIMPLE, _EN_SCALES,
+                                          connector="and", hundred_word="hundred"))
+            i = k
+            continue
+        out.append(words[i])
+        i += 1
+    return " ".join(out)
+
+
+def numbers_and_dates(text):
+    """RU и EN словари не пересекаются — применяем оба, порядок не важен."""
+    return numbers_and_dates_en(numbers_and_dates_ru(text))
+
+
+# ---------- математические слова ----------
+
 _MATH = [("умножить на", "*"), ("разделить на", "/"), ("делить на", "/"),
          ("плюс", "+"), ("минус", "-"), ("равно", "="),
-         ("процентов", "%"), ("процента", "%"), ("процент", "%")]
-_MATH_RE = re.compile(r"\b(" + "|".join(re.escape(a) for a, _ in _MATH) + r")\b",
-                      re.IGNORECASE)
+         ("процентов", "%"), ("процента", "%"), ("процент", "%"),
+         ("multiplied by", "*"), ("divided by", "/"),
+         ("plus", "+"), ("minus", "-"), ("equals", "="), ("percent", "%")]
+# "times"/"over" намеренно НЕ включены: "three times a day" — не формула
+_MATH_RE = re.compile(r"\b(" + "|".join(re.escape(a) for a, _ in
+                                        sorted(_MATH, key=lambda p: -len(p[0])))
+                      + r")\b", re.IGNORECASE)
 _MATH_MAP = dict(_MATH)
 
 
@@ -188,10 +330,10 @@ def math_symbols(text):
     return _MATH_RE.sub(lambda m: " " + _MATH_MAP[m.group(0).lower()] + " ", text)
 
 
+# ---------- фоновая очередь обработки ----------
+
 class TextPipeline(QObject):
-    """Финальный текст обрабатывается в фоне: замены -> числа/даты -> знаки -> пунктуация.
-    Порядок фраз сохраняется очередью. Команды выделяются ДО трансформаций."""
-    ready = Signal(list, str)   # [(kind, payload)], origin: "live" | "file"
+    ready = Signal(list, str)
     error = Signal(str)
 
     def __init__(self, parent=None):

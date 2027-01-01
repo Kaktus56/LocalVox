@@ -102,3 +102,58 @@ def test_hotkeys_all_disabled():
                        "record_mode": "toggle"})
     m.start()
     assert m._kb is None and m._ms is None
+
+def test_numbers_en():
+    assert numbers_and_dates("one two three") == "1 2 3"
+    assert numbers_and_dates("one hundred and twenty three") == "123"
+    assert numbers_and_dates("two thousand twenty five") == "2025"
+    assert numbers_and_dates("one and two") == "1 and 2"
+
+
+def test_dates_en():
+    assert numbers_and_dates("march fifth") == "05.03"
+    assert numbers_and_dates("the twenty-fifth of june") == "25.06"
+    assert numbers_and_dates("twenty fifth of june") == "25.06"
+    assert numbers_and_dates("january first two thousand twenty five") == "01.01.2025"
+    assert numbers_and_dates("march fifth nineteen eighty four") == "05.03.1984"
+
+
+def test_math_en():
+    from text_pipeline import math_symbols
+    t = " ".join(math_symbols(numbers_and_dates("two plus three equals five")).split())
+    assert t == "2 + 3 = 5"
+
+
+def test_settings_roundtrip(tmp_path):
+    from config import DEFAULTS, export_settings, import_settings_file
+    cfg = dict(DEFAULTS)
+    cfg["hotkey"] = "h"
+    cfg["numbers_enabled"] = True
+    cfg["voice_commands"] = [{"phrase": "знак точка", "action": "insert", "value": "."}]
+    p = tmp_path / "s.json"
+    export_settings(cfg, str(p))
+    back = import_settings_file(str(p))
+    assert back["hotkey"] == "h"
+    assert back["numbers_enabled"] is True
+    assert back["voice_commands"][0]["phrase"] == "знак точка"
+    assert back["device_index"] is None      # машинное не переносится
+
+
+def test_sanitize_garbage():
+    from config import sanitize_config
+    cfg = sanitize_config({"hotkey": " <ctrl> + h ", "model_cache_size": "99",
+                           "sleep_timeout": "abc", "voice_commands": "junk",
+                           "numbers_enabled": "false"})
+    assert cfg["hotkey"] == "<ctrl>+h"
+    assert cfg["model_cache_size"] == 4
+    assert cfg["sleep_timeout"] == 20
+    assert cfg["voice_commands"] == []
+    assert cfg["numbers_enabled"] is False
+
+def test_numbers_en_hundreds():
+    assert numbers_and_dates("one hundred and twenty three") == "123"
+    assert numbers_and_dates("one hundred and five") == "105"
+    assert numbers_and_dates("two hundred") == "200"
+    assert numbers_and_dates("nine hundred ninety nine") == "999"
+    assert numbers_and_dates("three hundred million") == "300000000"
+    assert numbers_and_dates("two million three hundred thousand") == "2300000"

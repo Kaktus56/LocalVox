@@ -13,13 +13,13 @@
   "allow_launch": false,
   "voice_commands": [
     {
-      "action": "launch",
       "phrase": "запусти блокнот",
+      "action": "launch",
       "value": "C:/Windows/system32/notepad.exe"
     },
     {
-      "action": "launch",
       "phrase": "запусти пэйнт",
+      "action": "launch",
       "value": "C:/Windows/system32/mspaint.exe"
     }
   ],
